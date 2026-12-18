@@ -500,7 +500,7 @@ function hydrateInitialState(): StudyAppState {
 
   return ensureDec18ProtectedAndUnlocked({
     ...saved,
-    version: 3,
+    version: 4,
     settings: {
       ...saved.settings,
       introDayMinutes: 0,
@@ -511,6 +511,7 @@ function hydrateInitialState(): StudyAppState {
       driveCloudCacheEnabled: saved.settings.driveCloudCacheEnabled ?? true,
       offlineMode: saved.settings.offlineMode ?? false,
       freeLessonAccess: saved.settings.freeLessonAccess ?? true,
+      aiEnabled: (saved.version ?? 0) < 4 ? true : (saved.settings.aiEnabled ?? true),
       aiTokensEstimatedToday: saved.settings.aiTokensEstimatedToday ?? 0,
     },
     flashcards: migratedFlashcards,

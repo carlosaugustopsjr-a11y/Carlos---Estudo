@@ -792,14 +792,14 @@ export const SettingsView: React.FC = () => {
         </div>
 
         <p className="text-xs text-[#697386] dark:text-[#A1A8BD] leading-relaxed">
-          Por padrão, os recursos de IA permanecem desativados para garantir funcionamento 100% offline-first e evitar qualquer consumo não solicitado. As credenciais são gerenciadas exclusivamente no ambiente do servidor (nunca no navegador).
+          Os recursos de IA funcionam exclusivamente sob demanda: nenhuma chamada é feita automaticamente em segundo plano, todas as respostas ficam em cache para evitar gasto desnecessário e você controla o limite diário.
         </p>
 
         <label className="py-2 flex items-center justify-between gap-4 cursor-pointer">
           <div>
-            <p className="text-sm font-medium">Habilitar chamadas ao Gemini (Fluctuate & Discursiva)</p>
+            <p className="text-sm font-medium">Permitir IA sob demanda (Fluctuate, Discursiva e geração de aulas)</p>
             <p className="text-xs text-[#697386] dark:text-[#A1A8BD]">
-              Usa rotas seguras do servidor com cache de respostas e limite diário configurável.
+              Usa cache de respostas e limite diário configurável para evitar consumo desnecessário.
             </p>
           </div>
           <input

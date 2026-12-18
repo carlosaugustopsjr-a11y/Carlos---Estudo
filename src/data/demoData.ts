@@ -1538,7 +1538,7 @@ export function createInitialStudyState(): StudyAppState {
     theoryShareMinutes: 270,
     questionsShareMinutes: 135,
     flashcardsShareMinutes: 35,
-    aiEnabled: false,
+    aiEnabled: true,
     aiDailyRequestLimit: 20,
     aiRequestsUsedToday: 0,
     aiLastUsageDate: todayKey,
@@ -1551,7 +1551,7 @@ export function createInitialStudyState(): StudyAppState {
   };
 
   return {
-    version: 3,
+    version: 4,
     settings,
     subjects: INITIAL_SUBJECTS,
     lessons: INITIAL_LESSONS,

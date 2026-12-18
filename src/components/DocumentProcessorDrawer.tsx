@@ -494,10 +494,10 @@ export const DocumentProcessorDrawer: React.FC<DocumentProcessorDrawerProps> = (
                 <div className="rounded-xl bg-[#E9DFF8]/60 dark:bg-[#2D2340] border border-[#9674C4]/40 p-4 space-y-2.5 text-xs">
                   <div className="font-semibold flex items-center gap-1.5">
                     <Sparkles className="w-4 h-4 text-[#7B58AD] dark:text-[#C5AEED]" />
-                    <span>Geração com Gemini desativada por padrão</span>
+                    <span>Geração com IA pausada nas Configurações</span>
                   </div>
                   <p className="text-[#4A5268] dark:text-[#C8CEE0] leading-relaxed">
-                    Para proteger seu controle de consumo, o envio deste trecho selecionado ao Gemini exige autorização explícita. O resultado fica em cache por assinatura SHA-256 e é sempre rotulado como <strong>Aguardando auditoria</strong>.
+                    O uso de IA funciona apenas sob demanda quando você clicar para gerar, com cache por assinatura SHA-256 para nunca gastar desnecessariamente.
                   </p>
                   <button
                     type="button"

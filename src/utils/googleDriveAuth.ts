@@ -307,7 +307,20 @@ export async function connectGoogleDrive(): Promise<{
       }
     }
 
-    const result = await signInWithPopup(auth, provider);
+    let result;
+    try {
+      result = await signInWithPopup(auth, provider);
+    } catch (popupErr) {
+      const code = (popupErr as { code?: string })?.code ?? '';
+      const rawMsg = popupErr instanceof Error ? popupErr.message : String(popupErr);
+      if (code === 'auth/unauthorized-domain' || rawMsg.includes('auth/unauthorized-domain')) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'este domínio';
+        throw new Error(
+          `Para sincronizar o Google Drive neste link, adicione o domínio "${host}" em Firebase Console → Authentication → Settings → Authorized domains.`
+        );
+      }
+      throw popupErr;
+    }
 
     if (!isAuthorizedPersonalAccount(result.user.email)) {
       cachedAccessToken = null;

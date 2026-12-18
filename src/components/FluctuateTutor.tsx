@@ -214,8 +214,8 @@ export const FluctuateTutor: React.FC = () => {
               <h3 className="text-sm font-semibold">Fluctuate · Apoio Contextual</h3>
               <p className="text-xs text-[#697386] dark:text-[#A1A8BD] mt-0.5">
                 {state.settings.aiEnabled
-                  ? `IA ativa · ${remainingQuota}/${state.settings.aiDailyRequestLimit} consultas restantes hoje`
-                  : 'Modo offline-first · IA desativada por padrão'}
+                  ? `IA sob demanda · ${remainingQuota}/${state.settings.aiDailyRequestLimit} consultas restantes hoje`
+                  : 'IA pausada nas Configurações · Glossário local ativo'}
               </p>
             </div>
             <button

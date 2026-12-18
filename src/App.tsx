@@ -4,7 +4,6 @@ import { FloatingAgendaWidget } from './components/FloatingAgendaWidget';
 import { FluctuateTutor } from './components/FluctuateTutor';
 import { LayoutShell } from './components/LayoutShell';
 import { PdfSourceViewer } from './components/PdfSourceViewer';
-import { PersonalAccessGate } from './components/PersonalAccessGate';
 import { PomodoroOverlay } from './components/PomodoroOverlay';
 import { StudyProvider, useStudy } from './context/StudyContext';
 import { AchievementsView } from './views/AchievementsView';
@@ -65,16 +64,14 @@ const ActiveSectionRouter: React.FC = () => {
 export default function App() {
   return (
     <StudyProvider>
-      <PersonalAccessGate>
-        <LayoutShell>
-          <ActiveSectionRouter />
-        </LayoutShell>
-        <PdfSourceViewer />
-        <CommitmentPinModal />
-        <FloatingAgendaWidget />
-        <PomodoroOverlay />
-        <FluctuateTutor />
-      </PersonalAccessGate>
+      <LayoutShell>
+        <ActiveSectionRouter />
+      </LayoutShell>
+      <PdfSourceViewer />
+      <CommitmentPinModal />
+      <FloatingAgendaWidget />
+      <PomodoroOverlay />
+      <FluctuateTutor />
     </StudyProvider>
   );
 }
