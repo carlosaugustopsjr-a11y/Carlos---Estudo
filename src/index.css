@@ -1,0 +1,150 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Source Serif 4", Georgia, Cambria, serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-lavender-primary: #9674C4;
+  --color-lavender-deep: #7B58AD;
+  --color-lavender-soft: #E9DFF8;
+  --color-pastel-blue: #DCEBFA;
+  --color-mint-green: #D9F2E5;
+  --color-pastel-pink: #F8DFE7;
+  --color-soft-gold: #F5E8BB;
+  --color-canvas: #F8F9FC;
+  --color-ink: #252638;
+  --color-muted: #697386;
+}
+
+:root {
+  --cq-canvas: #F8F9FC;
+  --cq-surface: #FFFFFF;
+  --cq-surface-subtle: #F3F4F9;
+  --cq-border: #E5E7F0;
+  --cq-text: #252638;
+  --cq-text-secondary: #697386;
+  --cq-primary: #9674C4;
+  --cq-primary-hover: #815EB2;
+  --cq-lavender-soft: #E9DFF8;
+  --cq-blue-soft: #DCEBFA;
+  --cq-mint-soft: #D9F2E5;
+  --cq-pink-soft: #F8DFE7;
+  --cq-gold-soft: #F5E8BB;
+  font-size: 16px;
+}
+
+.dark {
+  --cq-canvas: #12131C;
+  --cq-surface: #1A1C28;
+  --cq-surface-subtle: #222536;
+  --cq-border: #2C3044;
+  --cq-text: #F1F2F8;
+  --cq-text-secondary: #A1A8BD;
+  --cq-primary: #A98BD4;
+  --cq-primary-hover: #BBA2E0;
+  --cq-lavender-soft: #2D2340;
+  --cq-blue-soft: #1D2B3D;
+  --cq-mint-soft: #183029;
+  --cq-pink-soft: #36202A;
+  --cq-gold-soft: #332B19;
+  letter-spacing: 0.01em;
+}
+
+html[data-font-scale="sm"] {
+  font-size: 14.5px;
+}
+html[data-font-scale="md"] {
+  font-size: 16px;
+}
+html[data-font-scale="lg"] {
+  font-size: 17.5px;
+}
+html[data-font-scale="xl"] {
+  font-size: 19px;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--cq-canvas);
+  color: var(--cq-text);
+  overflow-x: hidden;
+}
+
+.font-reading {
+  font-family: var(--font-serif);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+/* Reduced motion support */
+html[data-reduced-motion="true"] *,
+html[data-reduced-motion="true"] *::before,
+html[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Breathing animation for Pomodoro rest */
+@keyframes breathePulse {
+  0%, 100% {
+    transform: scale(0.88);
+    opacity: 0.7;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+}
+
+.animate-breathe {
+  animation: breathePulse 8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Flashcard 3D flip utility */
+.perspective-1000 {
+  perspective: 1000px;
+}
+.preserve-3d {
+  transform-style: preserve-3d;
+}
+.backface-hidden {
+  backface-visibility: hidden;
+}
+.rotate-y-180 {
+  transform: rotateY(180deg);
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(105, 115, 134, 0.28);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(150, 116, 196, 0.55);
+}
