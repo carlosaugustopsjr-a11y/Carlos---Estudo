@@ -1613,9 +1613,7 @@ export function createInitialStudyState(): StudyAppState {
       fullscreenOpen: false,
       distractionFree: false,
     },
-    scheduleOverrides: {
-      '2026-12-18': 240,
-    },
+    scheduleOverrides: {},
     pdfAnnotations: [],
     pdfBookmarks: [],
     commitment: createInitialCommitmentState(),

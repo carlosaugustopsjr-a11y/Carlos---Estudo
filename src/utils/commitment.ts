@@ -39,7 +39,7 @@ export const DEC18_UNAVAILABILITY_EXCEPTION: CommitmentException = {
   dateKey: '2026-12-18',
   type: 'reagendamento_aprovado',
   reason:
-    'Início às 16h com estudo contínuo nos intervalos (pausa apenas para a janta às 19h) — aulas liberadas e dia protegido contra penalidade no Modo compromisso.',
+    'Horário livre hoje — disciplinas e aulas liberadas para estudar quando quiser, sem penalidade no Modo compromisso.',
   createdAt: '2026-12-18T08:30:00-03:00',
 };
 
@@ -56,9 +56,9 @@ export function createInitialCommitmentState(): CommitmentState {
 }
 
 /**
- * Ensures 2026-12-18 (starting at 16:00, studying through breaks, dinner pause at 19:00)
- * is protected from Commitment Mode penalties, reverses any penalty accidentally created for that date,
- * adjusts today's budget to 4h (240 min), shifts reminder past dinner (21:00), and enables unlocked lessons.
+ * Ensures 2026-12-18 has fully flexible study timing ("estudar quando quiser"):
+ * protected from Commitment Mode penalties, reverses any penalty accidentally created for that date,
+ * keeps today's disciplines available without an artificial reduced-hour cap, and keeps all lessons unlocked.
  */
 export function ensureDec18ProtectedAndUnlocked(state: StudyAppState): StudyAppState {
   const baseCommitment = state.commitment
@@ -68,7 +68,6 @@ export function ensureDec18ProtectedAndUnlocked(state: StudyAppState): StudyAppS
         config: {
           ...DEFAULT_COMMITMENT_CONFIG,
           ...(state.commitment.config ?? {}),
-          // Keep 19h dinner window undisturbed
           endOfDayReminderHour:
             state.commitment.config?.endOfDayReminderHour === 19
               ? 21
@@ -92,13 +91,11 @@ export function ensureDec18ProtectedAndUnlocked(state: StudyAppState): StudyAppS
       )
     : [{ ...DEC18_UNAVAILABILITY_EXCEPTION }, ...baseCommitment.exceptions];
 
-  const existingDec18Min = state.scheduleOverrides?.['2026-12-18'];
-  const nextDec18Min =
-    existingDec18Min === undefined ||
-    existingDec18Min === 360 ||
-    existingDec18Min === 300
-      ? 240
-      : existingDec18Min;
+  const nextScheduleOverrides = { ...(state.scheduleOverrides ?? {}) };
+  const existingDec18Min = nextScheduleOverrides['2026-12-18'];
+  if (existingDec18Min === 240 || existingDec18Min === 300 || existingDec18Min === 360) {
+    delete nextScheduleOverrides['2026-12-18'];
+  }
 
   let nextState: StudyAppState = {
     ...state,
@@ -106,10 +103,7 @@ export function ensureDec18ProtectedAndUnlocked(state: StudyAppState): StudyAppS
       ...state.settings,
       freeLessonAccess: state.settings.freeLessonAccess ?? true,
     },
-    scheduleOverrides: {
-      ...(state.scheduleOverrides ?? {}),
-      '2026-12-18': nextDec18Min,
-    },
+    scheduleOverrides: nextScheduleOverrides,
     commitment: {
       ...baseCommitment,
       exceptions,
@@ -124,7 +118,7 @@ export function ensureDec18ProtectedAndUnlocked(state: StudyAppState): StudyAppS
     const reversed = reverseCommitmentPenaltyEntry(
       nextState,
       activeDec18Penalty.id,
-      'Início ajustado para as 16h em 18/12/2026 (estudo nos intervalos, pausa na janta às 19h) — penalidade removida e XP restaurado.'
+      'Horário livre configurado em 18/12/2026 — disciplinas liberadas para estudar quando quiser, penalidade removida e XP restaurado.'
     );
     nextState = reversed.nextState;
   }
