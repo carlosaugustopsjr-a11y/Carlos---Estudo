@@ -207,7 +207,7 @@ export const PomegranateBonsaiPomodoro: React.FC<PomegranateBonsaiPomodoroProps>
     <div
       className={
         isFloating
-          ? 'fixed bottom-36 lg:bottom-22 right-4 lg:right-6 z-30 inline-flex items-center'
+          ? 'fixed bottom-36 lg:bottom-24 right-4 lg:right-6 z-40 inline-flex items-center'
           : 'relative inline-flex items-center'
       }
       onMouseEnter={() => setHovered(true)}
