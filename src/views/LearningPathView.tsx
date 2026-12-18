@@ -19,6 +19,7 @@ import {
 import { useStudy } from '../context/StudyContext';
 import type { LessonNodeStatus } from '../types/study';
 import { LessonReader } from '../components/LessonReader';
+import { LessonQuestionsDrawer } from '../components/LessonQuestionsDrawer';
 import { formatDatePtBr, formatHoursHuman } from '../utils/dateTime';
 
 const STATUS_META: Record<
@@ -84,10 +85,13 @@ export const LearningPathView: React.FC = () => {
 
   if (currentReadingLesson) {
     return (
-      <LessonReader
-        lesson={currentReadingLesson}
-        onBackToPath={closeLessonReader}
-      />
+      <>
+        <LessonReader
+          lesson={currentReadingLesson}
+          onBackToPath={closeLessonReader}
+        />
+        <LessonQuestionsDrawer lesson={currentReadingLesson} />
+      </>
     );
   }
 

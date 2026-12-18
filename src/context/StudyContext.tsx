@@ -102,6 +102,7 @@ import {
   fetchDrivePdfArrayBufferDirect,
   scanAuthorizedDriveFolderDirect,
 } from '../utils/driveDirectClient';
+import { buildLessonFromExtractedPdfLocally } from '../utils/localLessonBuilder';
 import {
   clearLocalPcCaches,
   deleteExtractedDocument,
@@ -255,7 +256,20 @@ interface StudyContextValue {
     selectedChapterIds: string[];
     pageStart: number;
     pageEnd: number;
+    preferLocal?: boolean;
+    extractedOverride?: ExtractedDocumentPayload;
+    silentToast?: boolean;
   }) => Promise<{ lessonId: string; cached: boolean } | null>;
+  batchExtractState: {
+    running: boolean;
+    currentIndex: number;
+    total: number;
+    currentFileName: string;
+    completedCount: number;
+    failedCount: number;
+  };
+  extractAndPrepareAllDriveDocuments: () => Promise<void>;
+  cancelBatchExtractAll: () => void;
   pauseProcessingJob: (jobId: string) => void;
   removeProcessingJob: (jobId: string) => void;
   clearLessonReauditFlag: (lessonId: string) => void;
@@ -564,6 +578,15 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [driveSyncing, setDriveSyncing] = useState<boolean>(false);
   const [driveAuthError, setDriveAuthError] = useState<string | null>(null);
   const silentAutoSyncedRef = useRef<boolean>(false);
+  const batchCancelRef = useRef<boolean>(false);
+  const [batchExtractState, setBatchExtractState] = useState({
+    running: false,
+    currentIndex: 0,
+    total: 0,
+    currentFileName: '',
+    completedCount: 0,
+    failedCount: 0,
+  });
 
   // Phase 3: PDF Viewer, Fluctuate Bridge, and Commitment PIN Barrier state
   const [pdfViewerRequest, setPdfViewerRequest] = useState<PdfViewerRequest | null>(null);
@@ -1367,12 +1390,10 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             todayKey < STUDY_START_DATE
           );
 
-          const skipBreak = prev.pomodoro.breakMinutes <= 0;
           draft.pomodoro = {
             ...prev.pomodoro,
-            phase: skipBreak ? 'foco' : 'pausa',
-            remainingSec:
-              (skipBreak ? prev.pomodoro.focusMinutes : prev.pomodoro.breakMinutes) * 60,
+            phase: 'foco',
+            remainingSec: prev.pomodoro.focusMinutes * 60,
             isRunning: false,
             completedCyclesToday: cycleNum,
             lastTickTimestamp: undefined,
@@ -1382,15 +1403,13 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           pushToast({
             title:
               todayKey >= STUDY_START_DATE
-                ? `Pomodoro concluído · +${XP_VALUES.pomodoro} XP`
-                : 'Pomodoro de preparação concluído',
+                ? `Bonsai de romã colhido! +${XP_VALUES.pomodoro} XP`
+                : 'Bonsai de romã concluído',
             description:
               todayKey >= STUDY_START_DATE
-                ? skipBreak
-                  ? 'Excelente foco! Modo contínuo pronto para o próximo bloco de estudo.'
-                  : `Excelente foco! Hora de uma pausa respiratória de ${prev.pomodoro.breakMinutes} minutos.`
+                ? `Ciclo #${cycleNum} registrado no seu histórico oculto. O bonsai foi reiniciado para o próximo foco.`
                 : 'Sessão de ambientação registrada (a contagem oficial inicia em 18 dez).',
-            tone: 'lavender',
+            tone: 'mint',
           });
         } else {
           draft.pomodoro = {
@@ -3146,11 +3165,14 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           // Check offline downloaded buffer first, otherwise stream directly from Google Drive API v3
           pdfBuffer = await getPdfArrayBuffer(doc.id);
           if (!pdfBuffer) {
-            const token = getDriveAccessToken();
+            let token = getDriveAccessToken();
+            if (!token) {
+              token = await trySilentDriveTokenRefresh();
+            }
             if (!token) {
               setDriveConnected(false);
               throw new Error(
-                'Reconecte sua conta Google Drive para baixar e extrair o conteúdo deste PDF.'
+                'Clique em "Sincronizar Drive" no cabeçalho para baixar e extrair o conteúdo deste PDF.'
               );
             }
             try {
@@ -3296,38 +3318,22 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       selectedChapterIds: string[];
       pageStart: number;
       pageEnd: number;
+      preferLocal?: boolean;
+      extractedOverride?: ExtractedDocumentPayload;
+      silentToast?: boolean;
     }): Promise<{ lessonId: string; cached: boolean } | null> => {
       const doc = state.libraryDocuments.find((d) => d.id === params.documentId);
       if (!doc) return null;
 
-      if (!state.settings.aiEnabled) {
-        pushToast({
-          title: 'Gemini desativado por segurança',
-          description:
-            'Ative o processamento com Gemini em Configurações (ou no controle de consumo) antes de gerar a aula.',
-          tone: 'gold',
-        });
-        return null;
-      }
-
-      const usedToday =
-        state.settings.aiLastUsageDate === todayKey ? state.settings.aiRequestsUsedToday : 0;
-      if (usedToday >= state.settings.aiDailyRequestLimit) {
-        pushToast({
-          title: 'Limite diário de requisições de IA atingido',
-          description: `${usedToday}/${state.settings.aiDailyRequestLimit} consultas usadas hoje. O processamento foi interrompido com segurança.`,
-          tone: 'pink',
-        });
-        return null;
-      }
-
-      const extracted = await loadExtractedDocumentSmart(doc.id);
+      const extracted = params.extractedOverride ?? (await loadExtractedDocumentSmart(doc.id));
       if (!extracted) {
-        pushToast({
-          title: 'Extraia o PDF antes de gerar a aula',
-          description: 'Execute primeiro a etapa de extração de conteúdo para mapear as páginas.',
-          tone: 'gold',
-        });
+        if (!params.silentToast) {
+          pushToast({
+            title: 'Extraia o PDF antes de gerar a aula',
+            description: 'Execute primeiro a etapa de extração de conteúdo para mapear as páginas.',
+            tone: 'gold',
+          });
+        }
         return null;
       }
 
@@ -3394,36 +3400,69 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const subject = state.subjects.find((s) => s.id === doc.subjectId);
 
       try {
-        const resp = await fetch('/api/ai/process-lesson', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            documentId: doc.id,
-            fileName: doc.fileName,
-            subjectId: doc.subjectId,
-            subjectName: subject?.name ?? doc.subjectId,
-            documentCategory: doc.documentCategory ?? 'material_curso',
-            fingerprintSha256: extracted.sha256Fingerprint,
-            pageStart: effectiveStart,
-            pageEnd: effectiveEnd,
-            selectedPages: selectedPages.map((p) => ({
-              pageNumber: p.pageNumber,
-              text: p.text,
-            })),
-            aiEnabledByUser: state.settings.aiEnabled,
-            dailyRequestLimit: state.settings.aiDailyRequestLimit,
-          }),
-        });
+        const usedToday =
+          state.settings.aiLastUsageDate === todayKey ? state.settings.aiRequestsUsedToday : 0;
+        const canTryAiServer =
+          !params.preferLocal &&
+          state.settings.aiEnabled &&
+          !state.settings.offlineMode &&
+          usedToday < state.settings.aiDailyRequestLimit &&
+          totalChars <= 58000;
 
-        const contentType = resp.headers.get('content-type') || '';
-        const payload = contentType.includes('application/json')
-          ? await resp.json().catch(() => ({}))
-          : {};
-        if (!resp.ok || !payload.generated) {
-          throw new Error(
-            payload.error ||
-              'A geração automática de novas aulas por IA (Gemini) é opcional e está desativada nesta publicação gratuita sem servidor de IA. Todas as aulas já geradas e salvas no Google Drive e os PDFs originais continuam 100% disponíveis.'
-          );
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        let payload: any = {};
+        if (canTryAiServer) {
+          try {
+            const resp = await fetch('/api/ai/process-lesson', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                documentId: doc.id,
+                fileName: doc.fileName,
+                subjectId: doc.subjectId,
+                subjectName: subject?.name ?? doc.subjectId,
+                documentCategory: doc.documentCategory ?? 'material_curso',
+                fingerprintSha256: extracted.sha256Fingerprint,
+                pageStart: effectiveStart,
+                pageEnd: effectiveEnd,
+                selectedPages: selectedPages.map((p) => ({
+                  pageNumber: p.pageNumber,
+                  text: p.text,
+                })),
+                aiEnabledByUser: state.settings.aiEnabled,
+                dailyRequestLimit: state.settings.aiDailyRequestLimit,
+              }),
+            });
+
+            const contentType = resp.headers.get('content-type') || '';
+            if (resp.ok && contentType.includes('application/json')) {
+              payload = await resp.json().catch(() => ({}));
+            }
+          } catch {
+            // Static host (e.g. GitHub Pages) or offline — transparently fall back to browser-native builder
+            payload = {};
+          }
+        }
+
+        let builtLocally = false;
+        if (!payload.generated) {
+          builtLocally = true;
+          payload = {
+            generated: buildLessonFromExtractedPdfLocally({
+              doc,
+              extracted,
+              selectedPages,
+              subjectName: subject?.name ?? doc.subjectId,
+              subjectShortName: subject?.shortName ?? 'PDF',
+              subjectCode: subject?.code ?? '00',
+              effectiveStart,
+              effectiveEnd,
+            }),
+            cached: false,
+            estimatedInputTokens: 0,
+            estimatedOutputTokens: 0,
+            aiRequestsConsumed: 0,
+          };
         }
 
         const gen = payload.generated;
@@ -3794,33 +3833,40 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           generatedLessonId: lessonId,
         });
 
-        playFeedbackSound('milestone', state.settings.soundEffects);
-        pushToast({
-          title: payload.cached
-            ? 'Aula real carregada do cache (0 novas chamadas IA)'
-            : 'Aula real em 7 estágios criada com sucesso!',
-          description: `${newLesson.title} · ${newQuestions.length} questões Cebraspe · ${newFlashcards.length} flashcards · Status: Aguardando auditoria.`,
-          tone: 'mint',
-        });
+        if (!params.silentToast) {
+          playFeedbackSound('milestone', state.settings.soundEffects);
+          pushToast({
+            title: builtLocally
+              ? 'Aula integral estruturada no navegador (0 custo de API)'
+              : payload.cached
+              ? 'Aula real carregada do cache (0 novas chamadas IA)'
+              : 'Aula real em 7 estágios criada com sucesso!',
+            description: `${newLesson.title} · ${chapters.length} bloco(s) · ${newQuestions.length} questões · ${newFlashcards.length} flashcards.`,
+            tone: 'mint',
+          });
+        }
 
         return { lessonId, cached: Boolean(payload.cached) };
       } catch (err) {
         const message =
-          err instanceof Error ? err.message : 'Erro ao processar aula com Gemini.';
+          err instanceof Error ? err.message : 'Erro ao processar aula a partir do PDF.';
         setJobState('geracao_aula', 'erro', {
           errorMessage: message,
         });
-        pushToast({
-          title: 'Processamento interrompido',
-          description: message,
-          tone: 'pink',
-        });
+        if (!params.silentToast) {
+          pushToast({
+            title: 'Processamento interrompido',
+            description: message,
+            tone: 'pink',
+          });
+        }
         return null;
       }
     },
     [
       state.libraryDocuments,
       state.settings.aiEnabled,
+      state.settings.offlineMode,
       state.settings.aiLastUsageDate,
       state.settings.aiRequestsUsedToday,
       state.settings.aiDailyRequestLimit,
@@ -3828,11 +3874,120 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       state.subjects,
       state.lessons,
       todayKey,
+      loadExtractedDocumentSmart,
       upsertProcessingJob,
       updateLibraryDocument,
       pushToast,
     ]
   );
+
+  const cancelBatchExtractAll = useCallback(() => {
+    batchCancelRef.current = true;
+  }, []);
+
+  const extractAndPrepareAllDriveDocuments = useCallback(async () => {
+    if (batchExtractState.running) return;
+
+    const pendingPdfs = state.libraryDocuments.filter(
+      (d) =>
+        d.sourceType !== 'google_drive_referencia' &&
+        d.syncState !== 'removido_origem' &&
+        (d.mimeType === 'application/pdf' || d.fileName.toLowerCase().endsWith('.pdf')) &&
+        !(d.generatedLessonIds && d.generatedLessonIds.length > 0)
+    );
+
+    if (pendingPdfs.length === 0) {
+      pushToast({
+        title: 'Todos os PDFs sincronizados já estão prontos!',
+        description:
+          'Nenhum PDF pendente na Biblioteca. Se houver arquivos novos no Drive, clique em "Sincronizar Drive" primeiro.',
+        tone: 'mint',
+      });
+      return;
+    }
+
+    batchCancelRef.current = false;
+    let completed = 0;
+    let failed = 0;
+
+    setBatchExtractState({
+      running: true,
+      currentIndex: 0,
+      total: pendingPdfs.length,
+      currentFileName: pendingPdfs[0].fileName,
+      completedCount: 0,
+      failedCount: 0,
+    });
+
+    for (let i = 0; i < pendingPdfs.length; i++) {
+      if (batchCancelRef.current) break;
+      const doc = pendingPdfs[i];
+      setBatchExtractState({
+        running: true,
+        currentIndex: i + 1,
+        total: pendingPdfs.length,
+        currentFileName: doc.fileName,
+        completedCount: completed,
+        failedCount: failed,
+      });
+
+      try {
+        let extracted = await loadExtractedDocumentSmart(doc.id);
+        if (!extracted) {
+          extracted = await extractDocumentContent(doc.id);
+        }
+        if (!extracted) {
+          failed++;
+          continue;
+        }
+        const generated = await generateLessonFromDocument({
+          documentId: doc.id,
+          selectionMode: 'completo',
+          selectedChapterIds: [],
+          pageStart: 1,
+          pageEnd: extracted.totalPages,
+          preferLocal: true,
+          extractedOverride: extracted,
+          silentToast: true,
+        });
+        if (generated) {
+          completed++;
+        } else {
+          failed++;
+        }
+      } catch {
+        failed++;
+      }
+    }
+
+    const wasCancelled = batchCancelRef.current;
+    setBatchExtractState({
+      running: false,
+      currentIndex: 0,
+      total: pendingPdfs.length,
+      currentFileName: '',
+      completedCount: completed,
+      failedCount: failed,
+    });
+
+    pushToast({
+      title: wasCancelled
+        ? `Preparação pausada (${completed}/${pendingPdfs.length} prontos)`
+        : `Conteúdo preparado: ${completed} de ${pendingPdfs.length} PDF(s)!`,
+      description:
+        failed > 0
+          ? `${failed} arquivo(s) não puderam ser lidos agora (verifique a conexão com o Google Drive). Todo o restante já está na Trilha e salvo no Drive.`
+          : 'Todas as páginas foram extraídas sem cortes, transformadas em aulas completas e salvas no cache do seu Google Drive.',
+      tone: failed > 0 ? 'gold' : 'mint',
+    });
+  }, [
+    batchExtractState.running,
+    state.libraryDocuments,
+    loadExtractedDocumentSmart,
+    extractDocumentContent,
+    generateLessonFromDocument,
+    pushToast,
+  ]);
 
   const pauseProcessingJob = useCallback((jobId: string) => {
     setState((prev) => ({
@@ -5047,6 +5202,9 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     syncGoogleDriveFolder,
     extractDocumentContent,
     generateLessonFromDocument,
+    batchExtractState,
+    extractAndPrepareAllDriveDocuments,
+    cancelBatchExtractAll,
     pauseProcessingJob,
     removeProcessingJob,
     clearLessonReauditFlag,

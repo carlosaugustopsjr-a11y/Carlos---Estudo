@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useStudy } from '../context/StudyContext';
 import { formatTimerSeconds } from '../utils/dateTime';
+import { PomegranateBonsaiPomodoro } from './PomegranateBonsaiPomodoro';
 
 export const PomodoroOverlay: React.FC = () => {
   const {
@@ -48,11 +49,6 @@ export const PomodoroOverlay: React.FC = () => {
   }, [pomodoro.fullscreenOpen, pomodoro.phase]);
 
   if (!pomodoro.fullscreenOpen) return null;
-
-  const totalSec =
-    (pomodoro.phase === 'foco' ? pomodoro.focusMinutes : pomodoro.breakMinutes) * 60;
-  const elapsedPct =
-    totalSec > 0 ? Math.min(100, Math.round(((totalSec - pomodoro.remainingSec) / totalSec) * 100)) : 0;
 
   return (
     <div
@@ -141,8 +137,8 @@ export const PomodoroOverlay: React.FC = () => {
           </button>
         </div>
 
-        {/* Breathing Circle (During Break) or Focus Ring */}
-        <div className="relative flex items-center justify-center w-64 h-64 sm:w-72 sm:h-72 mb-8">
+        {/* Breathing Circle (During Break) or Hero Pomegranate Bonsai (Clock hidden until hover!) */}
+        <div className="relative flex flex-col items-center justify-center mb-8">
           {pomodoro.phase === 'pausa' ? (
             <div
               className={`w-56 h-56 sm:w-64 sm:h-64 rounded-full bg-[#D9F2E5] dark:bg-[#183029] border border-[#B2E1CA] dark:border-[#2A5344] flex flex-col items-center justify-center ${
@@ -157,41 +153,14 @@ export const PomodoroOverlay: React.FC = () => {
               </span>
             </div>
           ) : (
-            <div className="w-60 h-60 sm:w-68 sm:h-68 rounded-full bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] flex flex-col items-center justify-center relative">
-              <svg
-                className="absolute inset-0 w-full h-full -rotate-90"
-                viewBox="0 0 120 120"
-              >
-                <circle
-                  cx="60"
-                  cy="60"
-                  r="54"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="3"
-                  className="text-[#ECEEF5] dark:text-[#2C3044]"
-                />
-                <circle
-                  cx="60"
-                  cy="60"
-                  r="54"
-                  fill="none"
-                  stroke="#9674C4"
-                  strokeWidth="3.5"
-                  strokeLinecap="round"
-                  strokeDasharray={339.3}
-                  strokeDashoffset={339.3 - (339.3 * elapsedPct) / 100}
-                />
-              </svg>
-              <span className="font-mono text-5xl sm:text-6xl font-semibold tabular-nums relative z-10">
-                {formatTimerSeconds(pomodoro.remainingSec)}
-              </span>
-              <span className="text-xs text-[#697386] dark:text-[#A1A8BD] mt-2 relative z-10">
+            <div className="flex flex-col items-center gap-3">
+              <PomegranateBonsaiPomodoro variant="hero" />
+              <span className="text-xs text-[#697386] dark:text-[#A1A8BD]">
                 {pomodoro.isEmergencyPaused
                   ? 'Pausa de emergência ativa'
                   : pomodoro.isRunning
-                  ? 'Sessão em andamento · +25 XP ao concluir'
-                  : 'Pronto para iniciar'}
+                  ? 'Passe o cursor no bonsai para ver o tempo · 1 clique pausa · 2 cliques reinicia'
+                  : 'Clique no bonsai para cultivar seu foco (+25 XP ao florescer)'}
               </span>
             </div>
           )}

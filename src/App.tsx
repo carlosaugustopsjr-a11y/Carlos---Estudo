@@ -4,6 +4,7 @@ import { FloatingAgendaWidget } from './components/FloatingAgendaWidget';
 import { FluctuateTutor } from './components/FluctuateTutor';
 import { LayoutShell } from './components/LayoutShell';
 import { PdfSourceViewer } from './components/PdfSourceViewer';
+import { PomegranateBonsaiPomodoro } from './components/PomegranateBonsaiPomodoro';
 import { PomodoroOverlay } from './components/PomodoroOverlay';
 import { StudyProvider, useStudy } from './context/StudyContext';
 import { AchievementsView } from './views/AchievementsView';
@@ -70,6 +71,7 @@ export default function App() {
       <PdfSourceViewer />
       <CommitmentPinModal />
       <FloatingAgendaWidget />
+      <PomegranateBonsaiPomodoro variant="floating" />
       <PomodoroOverlay />
       <FluctuateTutor />
     </StudyProvider>

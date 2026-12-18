@@ -112,6 +112,9 @@ export const LibraryView: React.FC = () => {
     downloadProgressLabel,
     downloadSubjectOffline,
     removeSubjectOffline,
+    batchExtractState,
+    extractAndPrepareAllDriveDocuments,
+    cancelBatchExtractAll,
   } = useStudy();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -665,6 +668,110 @@ export const LibraryView: React.FC = () => {
           </div>
         )}
       </section>
+
+      {/* 1.5. ONE-CLICK COMPLETE CONTENT PREPARATION (ZERO OMISSIONS, ZERO API COST) */}
+      {(() => {
+        const allPdfDocs = realDocs.filter(
+          (d) =>
+            d.syncState !== 'removido_origem' &&
+            (d.mimeType === 'application/pdf' || d.fileName.toLowerCase().endsWith('.pdf'))
+        );
+        const readyPdfDocs = allPdfDocs.filter(
+          (d) => d.generatedLessonIds && d.generatedLessonIds.length > 0
+        );
+        const pendingPdfCount = allPdfDocs.length - readyPdfDocs.length;
+        const pctReady =
+          allPdfDocs.length > 0 ? Math.round((readyPdfDocs.length / allPdfDocs.length) * 100) : 0;
+
+        return (
+          <section className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#D4C3F0] dark:border-[#3D3158] p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1 max-w-2xl">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#7B58AD] dark:text-[#C5AEED]">
+                  <Layers className="w-4 h-4" />
+                  <span>Cobertura integral dos seus PDFs do Google Drive</span>
+                </div>
+                <h3 className="text-sm font-semibold">
+                  {allPdfDocs.length === 0
+                    ? 'Sincronize sua pasta do Google Drive para extrair todos os seus PDFs'
+                    : pendingPdfCount === 0
+                    ? `Tudo pronto: ${readyPdfDocs.length} de ${allPdfDocs.length} PDF(s) extraídos e transformados em aulas!`
+                    : `${readyPdfDocs.length} de ${allPdfDocs.length} PDF(s) prontos · ${pendingPdfCount} aguardando extração integral`}
+                </h3>
+                <p className="text-xs text-[#697386] dark:text-[#A1A8BD] leading-relaxed">
+                  {allPdfDocs.length === 0
+                    ? 'Os PDFs ficam privados no seu Google Drive. Assim que o Drive sincronizar acima, clique em preparar tudo para extrair 100% das páginas sem cortes e sem custo de API.'
+                    : 'A extração integral lê 100% das páginas de cada PDF no navegador, gera aulas completas com capítulos, referências clicáveis, flashcards e salva tudo no cache do seu Google Drive (custo R$ 0).'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {batchExtractState.running ? (
+                  <button
+                    type="button"
+                    onClick={cancelBatchExtractAll}
+                    className="px-4 py-2.5 rounded-xl bg-[#F8DFE7] dark:bg-[#36202A] border border-[#EABCCB] dark:border-[#5D3345] text-[#7D2440] dark:text-[#F3B0C4] text-xs font-semibold inline-flex items-center gap-2"
+                  >
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Pausar preparação</span>
+                  </button>
+                ) : allPdfDocs.length === 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => void connectDriveAccount()}
+                    disabled={driveAuthLoading}
+                    className="px-4 py-2.5 rounded-xl bg-[#9674C4] hover:bg-[#815EB2] text-white text-xs font-semibold inline-flex items-center gap-2"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Sincronizar pasta do Drive</span>
+                  </button>
+                ) : pendingPdfCount > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => void extractAndPrepareAllDriveDocuments()}
+                    className="px-4 py-2.5 rounded-xl bg-[#9674C4] hover:bg-[#815EB2] text-white text-xs font-semibold inline-flex items-center gap-2"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Extrair e preparar todos ({pendingPdfCount} PDFs)</span>
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#D9F2E5] dark:bg-[#183029] text-[#1D5C3E] dark:text-[#98E2BD] text-xs font-semibold">
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>100% extraído ({pctReady}%)</span>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {batchExtractState.running && (
+              <div className="space-y-1.5 pt-1">
+                <div className="flex items-center justify-between text-xs text-[#4A5268] dark:text-[#C8CEE0]">
+                  <span className="truncate pr-3">
+                    Extraindo {batchExtractState.currentIndex} de {batchExtractState.total}:{' '}
+                    <strong>{batchExtractState.currentFileName}</strong>
+                  </span>
+                  <span className="font-mono tabular-nums shrink-0">
+                    {Math.round(
+                      (batchExtractState.currentIndex / Math.max(1, batchExtractState.total)) * 100
+                    )}
+                    %
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-[#F3F4F9] dark:bg-[#222536] overflow-hidden">
+                  <div
+                    className="h-full bg-[#9674C4] transition-all duration-300"
+                    style={{
+                      width: `${Math.round(
+                        (batchExtractState.currentIndex / Math.max(1, batchExtractState.total)) * 100
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* 2. FIRST REAL STUDY MISSION (REGIMENTO INTERNO PRIORITY) + API CONSUMPTION BAR */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">

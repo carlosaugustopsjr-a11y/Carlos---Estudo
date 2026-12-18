@@ -17,24 +17,22 @@ import {
   GraduationCap,
   Layers,
   Loader2,
-  Maximize2,
   Menu,
   Moon,
-  Pause,
   PenTool,
-  Play,
   RefreshCw,
   RotateCcw,
   Settings,
   StickyNote,
   Sun,
-  Timer,
   WifiOff,
   X,
 } from 'lucide-react';
 import { useStudy } from '../context/StudyContext';
 import type { NavSection } from '../types/study';
-import { formatTimerSeconds } from '../utils/dateTime';
+import { AdhdSoundControl } from './AdhdSoundControl';
+import { TermsDictionaryControl } from './TermsDictionaryModal';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface NavItem {
   id: NavSection;
@@ -78,8 +76,6 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     officialDueFlashcards,
     officialActiveMistakesList,
     updateSettings,
-    togglePomodoro,
-    setPomodoroFullscreen,
     setDistractionFree,
     offlineMode,
     toggleOfflineMode,
@@ -332,8 +328,9 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             </div>
           </div>
 
-          {/* Right Functional Controls: Drive Cloud Sync + Offline Mode Toggle + Pomodoro + Theme */}
+          {/* Right Functional Controls: Install + Drive Cloud Sync + Offline Mode Toggle + Pomodoro + Theme */}
           <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
             {/* Always-on Google Drive Sync / Reconnect button (when Online) */}
             {!offlineMode && (
               driveConnected ? (
@@ -412,36 +409,11 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               )}
             </button>
 
-            <div className="flex items-center gap-1.5 pl-3 pr-1.5 py-1 rounded-xl bg-[#F3F4F9] dark:bg-[#222536] border border-[#E5E7F0] dark:border-[#2C3044]">
-              <Timer className="w-3.5 h-3.5 text-[#7B58AD] dark:text-[#C5AEED] shrink-0" />
-              <span className="font-mono text-xs font-medium tabular-nums">
-                {formatTimerSeconds(state.pomodoro.remainingSec)}
-              </span>
-              <span className="hidden sm:inline text-[11px] text-[#697386] dark:text-[#A1A8BD]">
-                · {state.pomodoro.phase === 'foco' ? 'Foco' : 'Pausa'}
-              </span>
-              <button
-                type="button"
-                onClick={togglePomodoro}
-                aria-label={state.pomodoro.isRunning ? 'Pausar Pomodoro' : 'Iniciar Pomodoro'}
-                className="w-7 h-7 rounded-lg flex items-center justify-center bg-white dark:bg-[#1A1C28] text-[#252638] dark:text-[#F1F2F8] hover:text-[#9674C4] transition-colors"
-              >
-                {state.pomodoro.isRunning ? (
-                  <Pause className="w-3.5 h-3.5" />
-                ) : (
-                  <Play className="w-3.5 h-3.5" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => setPomodoroFullscreen(true)}
-                aria-label="Abrir modo foco em tela cheia"
-                title="Modo Foco em Tela Cheia"
-                className="w-7 h-7 rounded-lg flex items-center justify-center text-[#697386] dark:text-[#A1A8BD] hover:bg-white dark:hover:bg-[#1A1C28] transition-colors"
-              >
-                <Maximize2 className="w-3.5 h-3.5" />
-              </button>
-            </div>
+            {/* Fixed-header Terms Dictionary (by subject, A–Z rail + search) */}
+            <TermsDictionaryControl />
+
+            {/* Scientific ADHD/TDAH Focus Soundscapes (Brown/Pink noise, Binaural, Gamma 40 Hz) */}
+            <AdhdSoundControl />
 
             <button
               type="button"
