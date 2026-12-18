@@ -31,6 +31,7 @@ import {
 import { useStudy } from '../context/StudyContext';
 import type { NavSection } from '../types/study';
 import { AdhdSoundControl } from './AdhdSoundControl';
+import { MeditationControl } from './MeditationControl';
 import { TermsDictionaryControl } from './TermsDictionaryModal';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -412,8 +413,11 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             {/* Fixed-header Terms Dictionary (by subject, A–Z rail + search) */}
             <TermsDictionaryControl />
 
-            {/* Scientific ADHD/TDAH Focus Soundscapes (Brown/Pink noise, Binaural, Gamma 40 Hz) */}
+            {/* Study Soundscapes (Scientific TDAH + Nature/Rain/Garden/Cafe/Bookstore) */}
             <AdhdSoundControl />
+
+            {/* 10-Min Guided Meditation Soundscapes right next to Study Sounds */}
+            <MeditationControl />
 
             <button
               type="button"

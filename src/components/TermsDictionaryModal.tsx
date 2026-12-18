@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   BookA,
@@ -143,18 +144,20 @@ export const TermsDictionaryControl: React.FC = () => {
         <span className="hidden sm:inline">Dicionário</span>
       </button>
 
-      {open && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/45 backdrop-blur-[2px]"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Dicionário de Termos"
-          onClick={() => setOpen(false)}
-        >
+      {open &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-3xl h-[86vh] max-h-[760px] rounded-3xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] shadow-2xl flex flex-col overflow-hidden"
+            className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-6 bg-black/45 backdrop-blur-[2px]"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Dicionário de Termos"
+            onClick={() => setOpen(false)}
           >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-3xl h-[86vh] max-h-[760px] rounded-3xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] shadow-2xl flex flex-col overflow-hidden"
+            >
             {/* Modal Header */}
             <div className="px-5 py-4 border-b border-[#E5E7F0] dark:border-[#2C3044] flex items-center justify-between gap-3 shrink-0 bg-[#F8F9FC] dark:bg-[#151722]">
               <div className="flex items-center gap-2.5 min-w-0">
@@ -450,9 +453,10 @@ export const TermsDictionaryControl: React.FC = () => {
                 </div>
               </div>
             )}
-          </div>
-        </div>
-      )}
+            </div>
+          </div>,
+          document.body
+        )}
     </>
   );
 };

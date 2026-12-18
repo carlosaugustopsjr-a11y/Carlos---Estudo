@@ -1,5 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AudioLines, Headphones, Pause, Play, Volume2, X } from 'lucide-react';
+import {
+  AudioLines,
+  Brain,
+  Coffee,
+  Headphones,
+  Pause,
+  Play,
+  Trees,
+  Volume2,
+  X,
+} from 'lucide-react';
 import {
   ADHD_SOUND_TRACKS,
   adhdAudioEngine,
@@ -9,9 +19,22 @@ import {
 export const AdhdSoundControl: React.FC = () => {
   const [open, setOpen] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [categoryTab, setCategoryTab] = useState<'cientifico' | 'natureza'>('cientifico');
   const [selectedMode, setSelectedMode] = useState<AdhdSoundMode>('brown');
-  const [volume, setVolume] = useState<number>(35);
+  const [volume, setVolume] = useState<number>(38);
   const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // Sync play state if Meditation takes over or audio stops externally
+  useEffect(() => {
+    return adhdAudioEngine.subscribe(({ channel, mode }) => {
+      if (channel === 'study' && mode) {
+        setPlaying(true);
+        setSelectedMode(mode as AdhdSoundMode);
+      } else {
+        setPlaying(false);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -28,25 +51,26 @@ export const AdhdSoundControl: React.FC = () => {
   const currentTrack =
     ADHD_SOUND_TRACKS.find((t) => t.id === selectedMode) ?? ADHD_SOUND_TRACKS[0];
 
+  const visibleTracks = ADHD_SOUND_TRACKS.filter((t) => t.category === categoryTab);
+
   const handleTogglePlay = () => {
     if (playing) {
       adhdAudioEngine.stop();
-      setPlaying(false);
     } else {
       adhdAudioEngine.start(selectedMode, volume / 100);
-      setPlaying(true);
     }
   };
 
   const handleSelectMode = (mode: AdhdSoundMode) => {
     setSelectedMode(mode);
     adhdAudioEngine.start(mode, volume / 100);
-    setPlaying(true);
   };
 
   const handleVolumeChange = (val: number) => {
     setVolume(val);
-    adhdAudioEngine.setVolume(val / 100);
+    if (playing) {
+      adhdAudioEngine.setVolume(val / 100);
+    }
   };
 
   return (
@@ -55,7 +79,7 @@ export const AdhdSoundControl: React.FC = () => {
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        title="Sons científicos de concentração para TDAH (Ruído Marrom, Rosa, Binaurais e 40 Hz)"
+        title="Sons de estudo: científicos para TDAH, chuva fraca, jardim, cafeteria calma e livraria com música suave"
         className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
           playing
             ? 'bg-[#D9F2E5]/75 dark:bg-[#183029] border-[#A7DFC2] dark:border-[#2A5344] text-[#1D5C3E] dark:text-[#98E2BD]'
@@ -68,23 +92,23 @@ export const AdhdSoundControl: React.FC = () => {
           <Headphones className="w-3.5 h-3.5 shrink-0 text-[#7B58AD] dark:text-[#C5AEED]" />
         )}
         <span className="hidden md:inline">
-          {playing ? `Foco · ${currentTrack.shortLabel}` : 'Sons TDAH'}
+          {playing ? `Som · ${currentTrack.shortLabel}` : 'Sons TDAH'}
         </span>
       </button>
 
       {open && (
         <div
           role="dialog"
-          aria-label="Sons científicos de concentração para TDAH"
-          className="absolute right-0 top-full mt-2 z-50 w-[320px] sm:w-[356px] rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] shadow-xl p-4 space-y-3.5"
+          aria-label="Sons de concentração para estudo"
+          className="absolute right-0 top-full mt-2 z-50 w-[330px] sm:w-[374px] rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] shadow-xl p-4 space-y-3"
         >
           <div className="flex items-start justify-between gap-2">
             <div>
               <h3 className="text-sm font-semibold text-[#252638] dark:text-[#F1F2F8]">
-                Sons científicos · Foco TDAH
+                Sons para Estudo &amp; Foco TDAH
               </h3>
               <p className="text-[11px] text-[#697386] dark:text-[#A1A8BD] mt-0.5">
-                Síntese acústica pura no navegador (100% offline e sem cortes).
+                Científicos, natureza e ambientes calmos (100% offline).
               </p>
             </div>
             <button
@@ -97,9 +121,37 @@ export const AdhdSoundControl: React.FC = () => {
             </button>
           </div>
 
+          {/* Category Switcher */}
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#ECEEF5] dark:bg-[#222536]">
+            <button
+              type="button"
+              onClick={() => setCategoryTab('cientifico')}
+              className={`py-1.5 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                categoryTab === 'cientifico'
+                  ? 'bg-white dark:bg-[#1A1C28] text-[#252638] dark:text-[#F1F2F8] shadow-xs'
+                  : 'text-[#697386] dark:text-[#A1A8BD]'
+              }`}
+            >
+              <Brain className="w-3.5 h-3.5" />
+              <span>Científicos TDAH</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCategoryTab('natureza')}
+              className={`py-1.5 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                categoryTab === 'natureza'
+                  ? 'bg-white dark:bg-[#1A1C28] text-[#252638] dark:text-[#F1F2F8] shadow-xs'
+                  : 'text-[#697386] dark:text-[#A1A8BD]'
+              }`}
+            >
+              <Trees className="w-3.5 h-3.5" />
+              <span>Natureza &amp; Locais</span>
+            </button>
+          </div>
+
           {/* Track List */}
-          <div className="space-y-1.5 max-h-[260px] overflow-y-auto pr-0.5">
-            {ADHD_SOUND_TRACKS.map((track) => {
+          <div className="space-y-1.5 max-h-[275px] overflow-y-auto pr-0.5">
+            {visibleTracks.map((track) => {
               const active = selectedMode === track.id;
               return (
                 <button
@@ -113,8 +165,11 @@ export const AdhdSoundControl: React.FC = () => {
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#252638] dark:text-[#F1F2F8]">
-                      {track.title}
+                    <span className="text-xs font-semibold text-[#252638] dark:text-[#F1F2F8] inline-flex items-center gap-1.5">
+                      {track.id === 'cafeteria_calma' && (
+                        <Coffee className="w-3.5 h-3.5 text-[#8E674A] shrink-0" />
+                      )}
+                      <span>{track.title}</span>
                     </span>
                     {track.requiresHeadphones && (
                       <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[#DCEBFA] dark:bg-[#1D2B3D] text-[#28558A] dark:text-[#9FC7F4]">
