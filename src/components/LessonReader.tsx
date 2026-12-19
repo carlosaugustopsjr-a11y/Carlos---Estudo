@@ -10,6 +10,7 @@ import {
   EyeOff,
   FileText,
   Highlighter,
+  RefreshCw,
   Repeat,
   RotateCcw,
   Square,
@@ -86,6 +87,7 @@ export const LessonReader: React.FC<{
     updatePdfAnnotation,
     deletePdfAnnotation,
     askFluctuateFromSelection,
+    rebuildLessonTextFromPdf,
   } = useStudy();
 
   const progress = state.lessonProgress[lesson.id];
@@ -93,6 +95,37 @@ export const LessonReader: React.FC<{
   const subject = state.subjects.find((s) => s.id === lesson.subjectId);
   const [showQuickNotes, setShowQuickNotes] = useState(false);
   const [smartBoldingEnabled, setSmartBoldingEnabled] = useState(true);
+  const [rebuildingFromPdf, setRebuildingFromPdf] = useState(false);
+  const autoRebuiltLessonIdsRef = useRef<Set<string>>(new Set());
+
+  // Automatically upgrade legacy PDF lessons (built before lossless geometric extraction)
+  // directly from the real PDF in Google Drive / cache so missing words ("art. 58", short phrases) are restored!
+  useEffect(() => {
+    if (!lesson.sourceDocumentId) return;
+    const needsUpgrade =
+      (lesson.textFormatVersion ?? 0) < 3 ||
+      lesson.chapters.some((ch) =>
+        ch.paragraphs.some(
+          (p) =>
+            /\[P[áa]gina\s+\d+\]/i.test(p) ||
+            /(?:p[óo]s|pr[ée])[-\s]+edital\s+20\d{2}/i.test(p)
+        )
+      );
+    if (!needsUpgrade) return;
+    if (autoRebuiltLessonIdsRef.current.has(lesson.id)) return;
+
+    autoRebuiltLessonIdsRef.current.add(lesson.id);
+    let cancelled = false;
+    setRebuildingFromPdf(true);
+    void rebuildLessonTextFromPdf(lesson.id, { forceReextractPdf: true, silent: true }).finally(
+      () => {
+        if (!cancelled) setRebuildingFromPdf(false);
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [lesson.id, lesson.sourceDocumentId, lesson.textFormatVersion, lesson.chapters, rebuildLessonTextFromPdf]);
 
   // Mouse-selection inline highlight toolbar + click-to-edit annotation popover
   const theoryContainerRef = useRef<HTMLDivElement | null>(null);
@@ -649,6 +682,17 @@ export const LessonReader: React.FC<{
           {/* STAGE 2: TEORIA COMPLETA */}
           {activeLessonStage === 'teoria' && (
             <div ref={theoryContainerRef} className="space-y-6">
+              {/* Automatic lossless PDF repair progress notice */}
+              {rebuildingFromPdf && (
+                <div className="rounded-2xl bg-[#E9DFF8]/65 dark:bg-[#2D2340]/75 border border-[#C9B3EC] dark:border-[#49376B] px-5 py-3 flex items-center gap-3 text-xs sm:text-sm text-[#3F2B63] dark:text-[#DFD0FA]">
+                  <RefreshCw className="w-4 h-4 animate-spin shrink-0 text-[#7B58AD] dark:text-[#C5AEED]" />
+                  <span>
+                    Restaurando o texto completo desta aula direto do PDF original (costurando
+                    parágrafos, recuperando trechos e removendo rodapés)…
+                  </span>
+                </div>
+              )}
+
               {/* Reading Comfort & Highlighter Bar */}
               <div className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
@@ -670,6 +714,29 @@ export const LessonReader: React.FC<{
                     <Bold className="w-3.5 h-3.5" />
                     <span>Negrito guiado</span>
                   </button>
+
+                  {lesson.sourceDocumentId && (
+                    <button
+                      type="button"
+                      disabled={rebuildingFromPdf}
+                      onClick={() => {
+                        setRebuildingFromPdf(true);
+                        void rebuildLessonTextFromPdf(lesson.id, {
+                          forceReextractPdf: true,
+                          silent: false,
+                        }).finally(() => setRebuildingFromPdf(false));
+                      }}
+                      title="Reextrai e organiza o texto integral diretamente do PDF original no Drive, mantendo todo seu progresso e grifos"
+                      className="px-3 py-1.5 rounded-lg border border-[#E5E7F0] dark:border-[#2C3044] hover:border-[#C9B3EC] text-xs font-medium text-[#525D73] dark:text-[#B8C0D6] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 text-[#7B58AD] dark:text-[#C5AEED] ${
+                          rebuildingFromPdf ? 'animate-spin' : ''
+                        }`}
+                      />
+                      <span>{rebuildingFromPdf ? 'Restaurando…' : 'Reorganizar do PDF'}</span>
+                    </button>
+                  )}
 
                   {ttsPlaying ? (
                     <button

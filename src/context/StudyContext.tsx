@@ -262,6 +262,10 @@ interface StudyContextValue {
     extractedOverride?: ExtractedDocumentPayload;
     silentToast?: boolean;
   }) => Promise<{ lessonId: string; cached: boolean } | null>;
+  rebuildLessonTextFromPdf: (
+    lessonId: string,
+    options?: { forceReextractPdf?: boolean; silent?: boolean }
+  ) => Promise<boolean>;
   batchExtractState: {
     running: boolean;
     currentIndex: number;
@@ -3793,6 +3797,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           questionIds: newQuestions.map((q) => q.id),
           flashcardIds: newFlashcards.map((fc) => fc.id),
           generatedAt: new Date().toISOString(),
+          textFormatVersion: 3,
         };
 
         const newAuditItems: SyllabusAuditItem[] = (
@@ -3922,6 +3927,229 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       loadExtractedDocumentSmart,
       upsertProcessingJob,
       updateLibraryDocument,
+      pushToast,
+    ]
+  );
+
+  const rebuildLessonTextFromPdf = useCallback(
+    async (
+      lessonId: string,
+      options?: { forceReextractPdf?: boolean; silent?: boolean }
+    ): Promise<boolean> => {
+      const lesson = state.lessons.find((l) => l.id === lessonId);
+      if (!lesson || !lesson.sourceDocumentId) return false;
+
+      const doc = state.libraryDocuments.find((d) => d.id === lesson.sourceDocumentId);
+      if (!doc) return false;
+
+      try {
+        let extracted: ExtractedDocumentPayload | null = null;
+
+        // Re-extract directly from the real PDF binary using the geometric lossless extractor
+        // so words dropped by older splitters ("art. 58", short phrases, footers) are 100% restored!
+        if (options?.forceReextractPdf !== false) {
+          let pdfBuffer = await getPdfArrayBuffer(doc.id);
+          if (!pdfBuffer && doc.sourceType === 'google_drive' && doc.driveFileId) {
+            let token = getDriveAccessToken();
+            if (!token) {
+              token = await trySilentDriveTokenRefresh();
+            }
+            if (token) {
+              try {
+                pdfBuffer = await fetchDrivePdfArrayBufferDirect(
+                  token,
+                  doc.driveFileId,
+                  doc.mimeType ?? 'application/pdf'
+                );
+              } catch {
+                pdfBuffer = null;
+              }
+            }
+          }
+
+          if (pdfBuffer) {
+            extracted = await extractPdfInBrowser(pdfBuffer, doc.id, doc.fileName);
+            const activeDriveToken = getDriveAccessToken();
+            if (
+              activeDriveToken &&
+              !state.settings.offlineMode &&
+              state.settings.driveCloudCacheEnabled !== false
+            ) {
+              void saveExtractedToDriveCloud(activeDriveToken, doc.id, extracted).catch(
+                () => undefined
+              );
+            }
+            if (state.offlineSubjectPacks?.[doc.subjectId]) {
+              void saveExtractedDocument(extracted).catch(() => undefined);
+            }
+          }
+        }
+
+        if (!extracted) {
+          extracted = await loadExtractedDocumentSmart(doc.id);
+        }
+        if (!extracted || extracted.pages.length === 0) return false;
+
+        // Respect the lesson's original page range (e.g. "pp. 1–45" or "p. 5") if present
+        let effectiveStart = 1;
+        let effectiveEnd = extracted.totalPages;
+        if (lesson.sourcePageRange) {
+          const rangeMatch = lesson.sourcePageRange.match(/(\d+)\s*[–-]\s*(\d+)/);
+          const singleMatch = lesson.sourcePageRange.match(/p\.\s*(\d+)/i);
+          if (rangeMatch) {
+            effectiveStart = Math.max(1, Math.min(extracted.totalPages, Number(rangeMatch[1])));
+            effectiveEnd = Math.max(
+              effectiveStart,
+              Math.min(extracted.totalPages, Number(rangeMatch[2]))
+            );
+          } else if (singleMatch) {
+            effectiveStart = Math.max(1, Math.min(extracted.totalPages, Number(singleMatch[1])));
+            effectiveEnd = effectiveStart;
+          }
+        }
+
+        const selectedPages = extracted.pages.filter(
+          (p) => p.pageNumber >= effectiveStart && p.pageNumber <= effectiveEnd
+        );
+        if (selectedPages.length === 0) return false;
+
+        const subject = state.subjects.find((s) => s.id === doc.subjectId);
+        const rebuilt = buildLessonFromExtractedPdfLocally({
+          doc,
+          extracted,
+          selectedPages,
+          subjectName: subject?.name ?? doc.subjectId,
+          subjectShortName: subject?.shortName ?? 'PDF',
+          subjectCode: subject?.code ?? '00',
+          effectiveStart,
+          effectiveEnd,
+        });
+
+        const ts = Date.now();
+        const pageRangeLabel =
+          effectiveStart === effectiveEnd
+            ? `p. ${effectiveStart}`
+            : `pp. ${effectiveStart}–${effectiveEnd}`;
+
+        setState((prev) => {
+          const target = prev.lessons.find((l) => l.id === lessonId);
+          if (!target) return prev;
+
+          const oldChapters = target.chapters;
+          const oldIdByIndex = oldChapters.map((c) => c.id);
+
+          const rebuiltChapters: LessonChapter[] = rebuilt.chapters.map((ch, cIdx) => {
+            const preservedId = oldIdByIndex[cIdx] ?? `ch-rebuilt-${ts}-${cIdx + 1}`;
+            const chapterSourceRefs: SourceReference[] =
+              ch.sourceReferences.length > 0
+                ? ch.sourceReferences.map((sr, sIdx) => ({
+                    id: `sref-rb-${ts}-${cIdx}-${sIdx}`,
+                    fileName: doc.fileName,
+                    documentId: doc.id,
+                    driveFileId: doc.driveFileId,
+                    pdfPageNumber: sr.pdfPageNumber,
+                    chapterOrSection: sr.chapterOrSection || ch.title,
+                    legalCitation: sr.legalCitation,
+                    sourceKind: 'pdf_curso',
+                  }))
+                : [
+                    {
+                      id: `sref-rb-${ts}-${cIdx}-default`,
+                      fileName: doc.fileName,
+                      documentId: doc.id,
+                      driveFileId: doc.driveFileId,
+                      pdfPageNumber: effectiveStart,
+                      chapterOrSection: ch.title,
+                      sourceKind: 'pdf_curso',
+                    },
+                  ];
+
+            return {
+              id: preservedId,
+              number: ch.number || String(cIdx + 1),
+              title: ch.title,
+              estimatedMinutes: ch.estimatedMinutes || 15,
+              paragraphs: ch.paragraphs,
+              sourceReferences: chapterSourceRefs,
+              strategicHighlights: ch.strategicHighlights,
+              pedagogicalBlocks: ch.pedagogicalBlocks.map((pb, pIdx) => ({
+                id: `pb-rb-${ts}-${cIdx}-${pIdx}`,
+                type: pb.type,
+                title: pb.title,
+                content: pb.content,
+                reference: pb.reference || `${doc.fileName} · ${pageRangeLabel}`,
+                sourceReferences: [
+                  {
+                    id: `pbref-rb-${ts}-${cIdx}-${pIdx}`,
+                    fileName: doc.fileName,
+                    documentId: doc.id,
+                    driveFileId: doc.driveFileId,
+                    pdfPageNumber: pb.pdfPageNumber,
+                    chapterOrSection: ch.title,
+                    legalCitation: pb.legalCitation,
+                    sourceKind: 'pdf_curso',
+                  },
+                ],
+              })),
+              comparativeTable: oldChapters[cIdx]?.comparativeTable,
+              expandableExamples: oldChapters[cIdx]?.expandableExamples,
+              legalReferences:
+                ch.legalReferences.length > 0
+                  ? ch.legalReferences
+                  : [`Fonte direta: ${doc.fileName} (${pageRangeLabel})`],
+            };
+          });
+
+          const validChapterIds = new Set(rebuiltChapters.map((c) => c.id));
+          const existingProg = prev.lessonProgress[lessonId];
+          const updatedProgress = existingProg
+            ? {
+                ...prev.lessonProgress,
+                [lessonId]: {
+                  ...existingProg,
+                  completedChapterIds: existingProg.completedChapterIds.filter((cid) =>
+                    validChapterIds.has(cid)
+                  ),
+                },
+              }
+            : prev.lessonProgress;
+
+          return {
+            ...prev,
+            lessons: prev.lessons.map((l) =>
+              l.id === lessonId
+                ? {
+                    ...l,
+                    chapters: rebuiltChapters,
+                    textFormatVersion: 3,
+                  }
+                : l
+            ),
+            lessonProgress: updatedProgress,
+          };
+        });
+
+        if (!options?.silent) {
+          pushToast({
+            title: 'Texto completo restaurado do PDF original',
+            description:
+              'Parágrafos costurados sem cortes, rodapés removidos e progresso/grifos preservados.',
+            tone: 'mint',
+          });
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [
+      state.lessons,
+      state.libraryDocuments,
+      state.subjects,
+      state.settings.offlineMode,
+      state.settings.driveCloudCacheEnabled,
+      state.offlineSubjectPacks,
+      loadExtractedDocumentSmart,
       pushToast,
     ]
   );
@@ -5308,6 +5536,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     syncGoogleDriveFolder,
     extractDocumentContent,
     generateLessonFromDocument,
+    rebuildLessonTextFromPdf,
     batchExtractState,
     extractAndPrepareAllDriveDocuments,
     cancelBatchExtractAll,

@@ -226,6 +226,16 @@ export function hasLocalProgressAheadOfRemote(
   if ((local.lessons?.length ?? 0) > (remote.lessons?.length ?? 0)) return true;
   if ((local.libraryDocuments?.length ?? 0) > (remote.libraryDocuments?.length ?? 0)) return true;
 
+  const localMaxFormatVersion = (local.lessons ?? []).reduce(
+    (acc, l) => acc + (l.textFormatVersion ?? 0),
+    0
+  );
+  const remoteMaxFormatVersion = (remote.lessons ?? []).reduce(
+    (acc, l) => acc + (l.textFormatVersion ?? 0),
+    0
+  );
+  if (localMaxFormatVersion > remoteMaxFormatVersion) return true;
+
   const localEssayChars = Object.values(local.essays ?? {}).reduce(
     (acc, e) => acc + (e.currentText?.length ?? 0) + (e.revisions?.length ?? 0) * 100,
     0
@@ -269,6 +279,20 @@ export function mergeCloudAndLocalState(
     }
   }
 
+  // Merge lessons preserving whichever copy has the newer lossless textFormatVersion
+  const lessonMap = new Map(
+    (remote.lessons ?? []).map((l) => [l.id, l])
+  );
+  for (const l of local.lessons ?? []) {
+    const existing = lessonMap.get(l.id);
+    if (
+      !existing ||
+      (l.textFormatVersion ?? 0) >= (existing.textFormatVersion ?? 0)
+    ) {
+      lessonMap.set(l.id, l);
+    }
+  }
+
   const merged: StudyAppState = {
     ...remote,
     ...local,
@@ -284,7 +308,7 @@ export function mergeCloudAndLocalState(
     lessonProgress: mergeLessonProgressMap(local.lessonProgress, remote.lessonProgress),
     dailyLogs: mergeDailyLogs(local.dailyLogs, remote.dailyLogs),
     essays: mergeEssays(local.essays, remote.essays),
-    lessons: mergeById(local.lessons, remote.lessons),
+    lessons: Array.from(lessonMap.values()),
     libraryDocuments: mergeById(local.libraryDocuments, remote.libraryDocuments),
     questions: mergeById(local.questions, remote.questions),
     flashcards: Array.from(cardMap.values()),

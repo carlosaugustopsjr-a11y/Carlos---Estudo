@@ -243,6 +243,7 @@ export interface Lesson {
   needsReaudit?: boolean;
   reauditReason?: string;
   generatedAt?: string;
+  textFormatVersion?: number;
 }
 
 export interface LessonProgress {

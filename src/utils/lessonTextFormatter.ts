@@ -9,7 +9,7 @@ export interface FormattedChapterBlock {
 const NOISE_LINE_PATTERNS: RegExp[] = [
   /^\s*www\.[a-z0-9.-]+\.[a-z]{2,}\S*\s*$/i,
   /^\s*https?:\/\/\S+\s*$/i,
-  /^\s*(?:estrat[ée]gia\s+concursos|gran\s+cursos|dire[çc][ãa]o\s+concursos|qconcursos|tecconcursos)\b[^.]{0,120}$/i,
+  /^\s*(?:estrat[ée]gia\s+concursos|gran\s+cursos|dire[çc][ãa]o\s+concursos|qconcursos|tecconcursos)\b[^.]{0,140}$/i,
   /^\s*p[áa]gina\s+\d+\s*(?:de|\/)\s*\d+\s*$/i,
   /^\s*\d+\s*(?:de|\/)\s*\d+\s*$/i,
   /^\s*-\s*\d+\s*-\s*$/,
@@ -17,7 +17,9 @@ const NOISE_LINE_PATTERNS: RegExp[] = [
   /^\s*\d{3}\.\d{3}\.\d{3}-\d{2}\s*$/,
   /^\s*[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\s*$/i,
   /^\s*todos\s+os\s+direitos\s+reservados[^.]{0,80}$/i,
-  /^\s*c[âa]mara\s+dos\s+deputados\s*\([^)]+\)\s*[-–—].{0,90}\d+\s*$/i,
+  /^\s*c[âa]mara\s+dos\s+deputados\s*\([^)]+\)\s*[-–—]?.{0,120}\d+\s*(?:\/\s*\d+)?\s*$/i,
+  /^\s*.{0,120}(?:p[óo]s|pr[ée])[-\s]+edital\s+20\d{2}.{0,160}\b\d{1,3}\s*\/\s*\d{2,4}\s*$/i,
+  /^\s*.{0,120}\((?:comunica[çc][ãa]o\s+social|jornalismo|analista\s+legislativo)[^)]*\)\s*\d{1,3}\s*\/\s*\d{2,4}\s*$/i,
   /^\s*prof\.?\s+[A-ZÁÉÍÓÚÂÊÔÃÕÇ][^\n]{2,65}\s*$/i,
   /^\s*aula\s+\d{1,2}\s*$/i,
 ];
@@ -29,6 +31,10 @@ const INLINE_NOISE_PATTERNS: RegExp[] = [
   /\bEstrat[ée]gia\s+Concursos\s*\|\s*[^.\n]{0,80}/gi,
   /\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g,
   /\b(?:p[áa]gina|p[áa]g\.)\s*\d+\s+de\s+\d+\b/gi,
+  // Course PDF running footers accidentally glued inline into sentences (e.g. "Comissões Parte 01 - pós edital 2026 Regimento Interno para Câmara dos Deputados (Comunicação Social – Jornalismo) 4/125")
+  /(?:[A-ZÁÉÍÓÚÂÊÔÃÕÇ][A-Za-zÀ-ÿ0-9\s/–-]{2,65}\s*[-–—]\s*)?(?:p[óo]s|pr[ée])[-\s]+edital\s+20\d{2}\s+[^\n.!?]{4,160}?\b\d{1,3}\s*\/\s*\d{2,4}\b/gi,
+  /(?:Regimento\s+Interno|Direito\s+\w+|L[íi]ngua\s+Portuguesa|Comunica[çc][ãa]o\s+Social|Racioc[íi]nio\s+L[óo]gico|Administra[çc][ãa]o)[^\n.!?]{0,90}?C[âa]mara\s+dos\s+Deputados\s*\([^)]+\)\s*\d{1,3}\s*\/\s*\d{2,4}\b/gi,
+  /\bC[âa]mara\s+dos\s+Deputados\s*\([^)]{3,65}\)\s*\d{1,3}\s*\/\s*\d{2,4}\b/gi,
 ];
 
 /**
@@ -42,7 +48,7 @@ export function cleanRawPdfText(raw: string): string {
     .replace(/\u00AD/g, '')
     .replace(/\r\n?/g, '\n')
     .replace(/([A-Za-zÀ-ÿ]{2,})-\s*\n\s*([a-zà-ÿ]{2,})/g, '$1$2')
-    .replace(/([A-Za-zÀ-ÿ]{3,})-\s+([a-zà-ÿ]{2,})/g, (match, left: string, right: string) => {
+    .replace(/([A-Za-zÀ-ÿ]{3,})-\s+([a-zà-ÿ]{2,})/g, (_match, left: string, right: string) => {
       // Preserve real Portuguese enclisis/compound hyphens like "trata-se", "artigo-base", "não-cumulativo"
       const enclitics = /^(se|lo|la|los|las|lhe|lhes|me|te|nos|vos|no|na|nos|nas)$/i;
       const keepPrefixes = /^(ex|vice|sub|pr[ée]|p[óo]s|pr[óo]|anti|auto|contra|extra|infra|inter|intra|macro|micro|mini|multi|neo|semi|sobre|super|supra|ultra|n[ãa]o|bem|mal)$/i;
@@ -78,6 +84,7 @@ export function cleanRawPdfText(raw: string): string {
     .replace(/[ \t]+([,.;:!?])/g, '$1')
     .replace(/([(\[])[ \t]+/g, '$1')
     .replace(/[ \t]+([)\]])/g, '$1')
+    .replace(/[ \t]{2,}/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
@@ -120,15 +127,22 @@ function isListItemLine(line: string): boolean {
   );
 }
 
+const TRAILING_ABBREV_RX =
+  /\b(?:arts?|inc|par|dr|dra|prof|profa|sr|sra|obs|ex|fig|tab|cap|sec|vol|ref|p|pp|n|no|nº|fls|etc|min|max|seg|tel|cel|gov|dep|sen|pres|const|reg|res|dec|est|fed|mun)\.$/i;
+
 function endsWithTerminalPunctuation(text: string): boolean {
-  return /[.!?:;»”")\]…]$/.test(text.trim());
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (TRAILING_ABBREV_RX.test(trimmed)) return false;
+  return /[.!?:;»”")\]…]$/.test(trimmed);
 }
 
 function startsAsContinuation(text: string): boolean {
   const t = text.trim();
   if (!t) return false;
-  // Starts with lowercase letter, comma/semicolon/closing paren, or Portuguese connector
+  // Starts with lowercase letter, comma/semicolon/closing paren, digit (e.g. "58..." right after "art."), or Portuguese connector
   if (/^[a-zà-ÿ,;)\]]/.test(t)) return true;
+  if (/^\d+[º°o]?\b/.test(t) && !/^\d{1,2}\.\s+[A-ZÁÉÍÓÚÂÊÔÃÕÇ]/.test(t)) return true;
   return /^(?:e|ou|mas|por[ée]m|contudo|todavia|entretanto|logo|portanto|assim|al[ée]m disso|ou seja|isto [ée]|pois|porque|que|qual|quais|onde|cujo|cuja|quando|enquanto|caso|salvo|exceto|bem como|no entanto)\b/i.test(
     t
   );
@@ -140,11 +154,14 @@ function startsAsContinuation(text: string): boolean {
  */
 function splitLongParagraphComfortably(paragraph: string): string[] {
   const clean = paragraph.replace(/\s+/g, ' ').trim();
-  if (clean.length <= 460) return [clean];
+  if (clean.length <= 480) return [clean];
 
   // Protect common Portuguese abbreviations (Art., Inc., Par., Dr., Prof., nº, etc.) before splitting sentences
   const protectedText = clean
-    .replace(/\b(Art|Arts|Inc|Par|Dr|Dra|Prof|Profa|Sr|Sra|Obs|Ex|Fig|Tab|Cap|Sec|Vol|Ref|p|pp|n|no|nº|fls)\./gi, '$1§DOT§')
+    .replace(
+      /\b(Art|Arts|Inc|Par|Dr|Dra|Prof|Profa|Sr|Sra|Obs|Ex|Fig|Tab|Cap|Sec|Vol|Ref|p|pp|n|no|nº|fls|etc)\./gi,
+      '$1§DOT§'
+    )
     .replace(/(\d)\.(\d)/g, '$1§DOT§$2');
 
   const rawSentences = protectedText
@@ -159,7 +176,7 @@ function splitLongParagraphComfortably(paragraph: string): string[] {
   for (const sentence of rawSentences) {
     if (!current) {
       current = sentence;
-    } else if (current.length + sentence.length + 1 <= 400) {
+    } else if (current.length + sentence.length + 1 <= 420) {
       current = `${current} ${sentence}`;
     } else {
       chunks.push(current);
@@ -169,7 +186,7 @@ function splitLongParagraphComfortably(paragraph: string): string[] {
   if (current) chunks.push(current);
 
   // Avoid leaving a tiny trailing orphan sentence alone
-  if (chunks.length >= 2 && chunks[chunks.length - 1].length < 95) {
+  if (chunks.length >= 2 && chunks[chunks.length - 1].length < 110) {
     const last = chunks.pop()!;
     chunks[chunks.length - 1] = `${chunks[chunks.length - 1]} ${last}`;
   }
@@ -178,16 +195,71 @@ function splitLongParagraphComfortably(paragraph: string): string[] {
 }
 
 /**
+ * Detects lines that repeat identically (ignoring page numbers) at the top/bottom of multiple pages
+ * so running headers/footers from any PDF template are removed cleanly even on cached extractions.
+ */
+function detectRepeatingEdgeLines(
+  pages: Array<{ pageNumber: number; text: string }>
+): Set<string> {
+  if (pages.length < 3) return new Set();
+  const norm = (s: string) => s.toLowerCase().replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
+  const counts = new Map<string, number>();
+
+  for (const page of pages) {
+    const lines = page.text
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const seen = new Set<string>();
+    const edgeLines = [...lines.slice(0, 3), ...lines.slice(Math.max(3, lines.length - 3))];
+    for (const ln of edgeLines) {
+      const sig = norm(ln);
+      if (sig.length >= 5 && !seen.has(sig)) {
+        seen.add(sig);
+        counts.set(sig, (counts.get(sig) ?? 0) + 1);
+      }
+    }
+  }
+
+  const threshold = Math.max(2, Math.ceil(pages.length * 0.35));
+  const repeating = new Set<string>();
+  for (const [sig, c] of counts.entries()) {
+    if (c >= threshold) repeating.add(sig);
+  }
+  return repeating;
+}
+
+/**
  * Converts cleaned multi-page PDF text into continuous, well-formed reading paragraphs & headings.
- * Used by localLessonBuilder when creating new lessons from PDFs.
+ * Used by localLessonBuilder when creating new or rebuilt lessons from PDFs.
  */
 export function buildContinuousParagraphsFromPages(
   pages: Array<{ pageNumber: number; text: string }>
 ): string[] {
+  const repeatingEdges = detectRepeatingEdgeLines(pages);
+  const normEdge = (s: string) => s.toLowerCase().replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
+
   const rawParagraphs: Array<{ text: string; pageNumber: number; isHeading: boolean; isList: boolean }> = [];
 
   for (const page of pages) {
-    const cleaned = cleanRawPdfText(page.text);
+    // Strip repeating top/bottom header/footer lines detected across this page group
+    const preFilteredLines = page.text.split('\n');
+    const nonEmptyCount = preFilteredLines.filter((l) => l.trim().length > 0).length;
+    let nonEmptySeen = 0;
+    const strippedPageText = preFilteredLines
+      .filter((rawLine) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed) return true;
+        nonEmptySeen += 1;
+        const isEdge = nonEmptySeen <= 3 || nonEmptySeen > nonEmptyCount - 3;
+        if (isEdge && repeatingEdges.has(normEdge(trimmed))) {
+          return false;
+        }
+        return true;
+      })
+      .join('\n');
+
+    const cleaned = cleanRawPdfText(strippedPageText);
     if (!cleaned) {
       rawParagraphs.push({
         text: `[Página ${page.pageNumber}] Página sem camada de texto selecionável (imagem ou digitalização). Use o botão da página abaixo para consultar o PDF original.`,
@@ -198,12 +270,12 @@ export function buildContinuousParagraphsFromPages(
       continue;
     }
 
-    // Reconstruct true paragraphs from single line breaks within the page
+    // Reconstruct true paragraphs: double newline = paragraph break, single newline = wrapped line inside same paragraph!
     const lines = cleaned.split('\n');
     let buffer = '';
     const flushBuffer = () => {
       const trimmed = buffer.replace(/\s+/g, ' ').trim();
-      if (trimmed.length >= 4) {
+      if (trimmed.length >= 1) {
         rawParagraphs.push({
           text: trimmed,
           pageNumber: page.pageNumber,
@@ -217,6 +289,7 @@ export function buildContinuousParagraphsFromPages(
     for (const rawLine of lines) {
       const line = rawLine.trim();
       if (!line) {
+        // Real blank line (vertical gap in PDF) — flush paragraph
         flushBuffer();
         continue;
       }
@@ -241,13 +314,12 @@ export function buildContinuousParagraphsFromPages(
       if (!buffer) {
         buffer = line;
       } else if (!endsWithTerminalPunctuation(buffer) || startsAsContinuation(line)) {
-        // Line wrapped in the PDF mid-sentence — join seamlessly!
-        buffer = `${buffer} ${line}`;
-      } else if (buffer.length < 180 && !isListItemLine(buffer)) {
+        // Wrapped mid-sentence — join seamlessly without breaking!
         buffer = `${buffer} ${line}`;
       } else {
-        flushBuffer();
-        buffer = line;
+        // Single newline after a complete sentence (normal PDF visual wrap inside a multi-sentence paragraph)
+        // Join into the same paragraph; comfortable chunking happens later ONLY at full sentence boundaries!
+        buffer = `${buffer} ${line}`;
       }
     }
     flushBuffer();
@@ -348,7 +420,7 @@ export function structureChapterParagraphs(rawParagraphs: string[]): FormattedCh
     // Explicit heading marker
     if (trimmed.startsWith('### ')) {
       normalized.push({
-        text: trimmed.slice(4).trim(),
+        text: cleanRawPdfText(trimmed.slice(4).trim()),
         isHeading: true,
         isList: false,
         rawSourceIndex: i,
@@ -356,17 +428,23 @@ export function structureChapterParagraphs(rawParagraphs: string[]): FormattedCh
       continue;
     }
 
-    // Legacy `[Página N] ...` prefix from older localLessonBuilder
+    // Legacy `[Página N] ...` prefix (or embedded `[Página N]`) from older localLessonBuilder
     let pageNumber: number | undefined;
     let body = trimmed;
     const legacyPage = body.match(/^\[P[áa]gina\s+(\d+)\]\s*(.*)$/i);
     if (legacyPage) {
       pageNumber = Number(legacyPage[1]);
       body = legacyPage[2].trim();
+    } else {
+      const embeddedPage = body.match(/\[P[áa]gina\s+(\d+)\]/i);
+      if (embeddedPage) {
+        pageNumber = Number(embeddedPage[1]);
+        body = body.replace(/\[P[áa]gina\s+\d+\]\s*/gi, ' ').trim();
+      }
     }
 
     const cleaned = cleanRawPdfText(body).replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!cleaned || cleaned.length < 3) continue;
+    if (!cleaned || cleaned.length < 2) continue;
 
     normalized.push({
       text: cleaned,
@@ -377,7 +455,7 @@ export function structureChapterParagraphs(rawParagraphs: string[]): FormattedCh
     });
   }
 
-  // Step 2: Repair broken sentence continuity across legacy paragraphs!
+  // Step 2: Repair broken sentence continuity across legacy paragraphs AND across page markers!
   const repaired: typeof normalized = [];
   for (const item of normalized) {
     // Pure page marker
@@ -386,12 +464,18 @@ export function structureChapterParagraphs(rawParagraphs: string[]): FormattedCh
       continue;
     }
 
-    const prev = [...repaired].reverse().find((x) => Boolean(x.text));
-    const prevIsLast = repaired.length > 0 && repaired[repaired.length - 1] === prev;
+    // Find the last textual item even if a page marker sits between the two halves of a broken sentence
+    let lastTextIdx = -1;
+    for (let k = repaired.length - 1; k >= 0; k--) {
+      if (repaired[k].text) {
+        lastTextIdx = k;
+        break;
+      }
+    }
+    const prev = lastTextIdx >= 0 ? repaired[lastTextIdx] : undefined;
 
     if (
       prev &&
-      prevIsLast &&
       !prev.isHeading &&
       !item.isHeading &&
       !item.isList &&
@@ -400,6 +484,16 @@ export function structureChapterParagraphs(rawParagraphs: string[]): FormattedCh
     ) {
       // Stitch broken sentence smoothly!
       prev.text = `${prev.text} ${item.text}`.replace(/\s+/g, ' ').trim();
+      // Preserve any new pageNumber as a clean marker AFTER the completed paragraph
+      if (item.pageNumber !== undefined && item.pageNumber !== prev.pageNumber) {
+        repaired.push({
+          text: '',
+          pageNumber: item.pageNumber,
+          isHeading: false,
+          isList: false,
+          rawSourceIndex: item.rawSourceIndex,
+        });
+      }
       continue;
     }
 

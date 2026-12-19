@@ -1,4 +1,4 @@
-const CACHE_NAME = 'camara-quest-2027-shell-v2';
+const CACHE_NAME = 'camara-quest-2027-shell-v3';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -46,10 +46,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first for all same-origin app files so updates appear immediately;
+  // Always check network fresh (bypassing stale HTTP cache) for HTML/JS/CSS so PWA updates appear immediately;
   // falls back to Cache Storage seamlessly when offline.
   event.respondWith(
-    fetch(req)
+    fetch(req, { cache: 'no-cache' })
       .then((res) => {
         if (res && res.status === 200 && res.type === 'basic') {
           const clone = res.clone();

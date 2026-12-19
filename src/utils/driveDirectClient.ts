@@ -662,43 +662,223 @@ export async function extractPdfInBrowser(
 
   try {
     const totalPages = pdf.numPages;
-    const pages: ExtractedPageInfo[] = [];
-    const scannedPages: number[] = [];
+    type RawExtractedPage = {
+      pageNumber: number;
+      lines: Array<{ text: string; isTopBand: boolean; isBottomBand: boolean; gapBefore: boolean }>;
+    };
+    const rawPages: RawExtractedPage[] = [];
 
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
       const page = await pdf.getPage(pageNumber);
+      const viewport = page.getViewport({ scale: 1 });
+      const pageHeight = viewport.height || 842;
       const textContent = await page.getTextContent();
 
-      // Reconstruct readable line breaks using PDF item Y coordinates when available
-      let lastY: number | null = null;
-      let pageText = '';
+      interface PositionedSpan {
+        str: string;
+        x: number;
+        y: number;
+        width: number;
+        fontSize: number;
+      }
+
+      const spans: PositionedSpan[] = [];
       for (const rawItem of textContent.items) {
         if (!('str' in rawItem)) continue;
-        const item = rawItem as { str: string; transform?: number[]; hasEOL?: boolean };
-        const y = Array.isArray(item.transform) ? Math.round(item.transform[5]) : null;
-        if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
-          pageText += '\n';
-        } else if (pageText.length > 0 && !pageText.endsWith('\n') && !pageText.endsWith(' ')) {
-          pageText += ' ';
+        const item = rawItem as {
+          str: string;
+          width?: number;
+          height?: number;
+          transform?: number[];
+        };
+        if (!item.str) continue;
+        const tr = Array.isArray(item.transform) ? item.transform : [1, 0, 0, 10, 0, 0];
+        const fontSize = Math.max(6, Math.abs(tr[3] || item.height || 10));
+        const x = Number.isFinite(tr[4]) ? tr[4] : 0;
+        const y = Number.isFinite(tr[5]) ? tr[5] : 0;
+        const width =
+          typeof item.width === 'number' && Number.isFinite(item.width)
+            ? item.width
+            : item.str.length * fontSize * 0.45;
+        spans.push({ str: item.str, x, y, width, fontSize });
+      }
+
+      // Group spans onto visual baselines (reading order: top to bottom, left to right)
+      spans.sort((a, b) => {
+        const yTol = Math.max(2.5, Math.min(a.fontSize, b.fontSize) * 0.42);
+        if (Math.abs(a.y - b.y) > yTol) return b.y - a.y;
+        return a.x - b.x;
+      });
+
+      interface VisualLine {
+        y: number;
+        fontSize: number;
+        spans: PositionedSpan[];
+      }
+      const visualLines: VisualLine[] = [];
+      for (const sp of spans) {
+        const current = visualLines[visualLines.length - 1];
+        const yTol = Math.max(2.5, Math.min(sp.fontSize, current?.fontSize ?? sp.fontSize) * 0.45);
+        if (current && Math.abs(current.y - sp.y) <= yTol) {
+          current.spans.push(sp);
+        } else {
+          visualLines.push({ y: sp.y, fontSize: sp.fontSize, spans: [sp] });
         }
-        pageText += item.str;
-        if (item.hasEOL) {
-          pageText += '\n';
+      }
+
+      // Estimate typical single-line vertical spacing on this page to detect real paragraph breaks
+      const yDeltas: number[] = [];
+      for (let i = 1; i < visualLines.length; i++) {
+        const d = visualLines[i - 1].y - visualLines[i].y;
+        if (d > 4 && d < 42) yDeltas.push(d);
+      }
+      yDeltas.sort((a, b) => a - b);
+      const medianLineStep =
+        yDeltas.length > 0 ? yDeltas[Math.floor(yDeltas.length * 0.5)] : 14;
+
+      const builtLines: RawExtractedPage['lines'] = [];
+      let prevLineY: number | null = null;
+      let prevFontSize = 11;
+
+      for (const vl of visualLines) {
+        vl.spans.sort((a, b) => a.x - b.x);
+        let lineText = '';
+        let prevEndX: number | null = null;
+        let prevStr = '';
+
+        for (const sp of vl.spans) {
+          const text = sp.str;
+          if (!text) continue;
+          if (prevEndX !== null) {
+            const gap = sp.x - prevEndX;
+            const spaceThreshold = Math.max(1.2, sp.fontSize * 0.16);
+            const prevEndsSpace = /\s$/.test(lineText) || /[(\[“"']$/.test(lineText);
+            const nextStartsSpace = /^\s/.test(text);
+            const nextStartsPunct = /^[,.;:!?)\]}»”º°%]/.test(text);
+            const prevEndedHyphen = /-$/.test(prevStr);
+
+            if (
+              !prevEndsSpace &&
+              !nextStartsSpace &&
+              !nextStartsPunct &&
+              !prevEndedHyphen &&
+              gap > spaceThreshold
+            ) {
+              lineText += ' ';
+            }
+          }
+          lineText += text;
+          prevEndX = sp.x + Math.max(0, sp.width);
+          prevStr = text;
         }
-        if (y !== null) lastY = y;
+
+        const cleanedLine = lineText
+          .replace(/\s+/g, ' ')
+          .replace(/[ \t]+([,.;:!?])/g, '$1')
+          .trim();
+
+        if (!cleanedLine) continue;
+
+        const verticalDelta = prevLineY !== null ? prevLineY - vl.y : 0;
+        const gapBefore =
+          prevLineY !== null &&
+          verticalDelta > Math.max(medianLineStep * 1.42, prevFontSize * 1.65);
+
+        // Top 9% or bottom 9% of the PDF page are classic running header/footer zones
+        const isTopBand = vl.y >= pageHeight * 0.91;
+        const isBottomBand = vl.y <= pageHeight * 0.09;
+
+        builtLines.push({
+          text: cleanedLine,
+          isTopBand,
+          isBottomBand,
+          gapBefore,
+        });
+
+        prevLineY = vl.y;
+        prevFontSize = vl.fontSize;
+      }
+
+      rawPages.push({ pageNumber, lines: builtLines });
+    }
+
+    // Cross-page running header/footer detection:
+    // Normalize digits (e.g. "4/125" -> "#/#") and count lines that repeat at the top/bottom of >= 25% of pages
+    const normalizeHeaderSig = (text: string) =>
+      text
+        .toLowerCase()
+        .replace(/\d+/g, '#')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const edgeLineCounts = new Map<string, number>();
+    for (const rp of rawPages) {
+      const seenOnPage = new Set<string>();
+      const total = rp.lines.length;
+      rp.lines.forEach((ln, idx) => {
+        const isEdge = ln.isTopBand || ln.isBottomBand || idx < 3 || idx >= total - 3;
+        if (!isEdge) return;
+        const sig = normalizeHeaderSig(ln.text);
+        if (sig.length >= 4 && !seenOnPage.has(sig)) {
+          seenOnPage.add(sig);
+          edgeLineCounts.set(sig, (edgeLineCounts.get(sig) ?? 0) + 1);
+        }
+      });
+    }
+
+    const repeatThreshold = totalPages >= 4 ? Math.max(3, Math.ceil(totalPages * 0.25)) : 9999;
+    const repeatingEdgeSigs = new Set<string>();
+    for (const [sig, count] of edgeLineCounts.entries()) {
+      if (count >= repeatThreshold) {
+        repeatingEdgeSigs.add(sig);
+      }
+    }
+
+    const pages: ExtractedPageInfo[] = [];
+    const scannedPages: number[] = [];
+
+    for (const rp of rawPages) {
+      const total = rp.lines.length;
+      const keptLines: Array<{ text: string; gapBefore: boolean }> = [];
+
+      rp.lines.forEach((ln, idx) => {
+        const isEdge = ln.isTopBand || ln.isBottomBand || idx < 3 || idx >= total - 3;
+        const sig = normalizeHeaderSig(ln.text);
+        if (isEdge && repeatingEdgeSigs.has(sig)) {
+          return;
+        }
+        // Also strip obvious course footer/header lines with page ratio (e.g. "... (Comunicação Social - Jornalismo) 4/125")
+        if (
+          isEdge &&
+          (/\b\d{1,3}\s*\/\s*\d{2,4}\s*$/.test(ln.text) ||
+            /^\s*www\.[a-z0-9.-]+\.[a-z]{2,}/i.test(ln.text) ||
+            /^\s*\d{1,4}\s*$/.test(ln.text))
+        ) {
+          return;
+        }
+        keptLines.push({ text: ln.text, gapBefore: ln.gapBefore });
+      });
+
+      let pageText = '';
+      for (let i = 0; i < keptLines.length; i++) {
+        const ln = keptLines[i];
+        if (i > 0) {
+          pageText += ln.gapBefore ? '\n\n' : '\n';
+        }
+        pageText += ln.text;
       }
 
       const normalized = pageText.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
       const charCount = normalized.length;
       const isLikelyScanned = charCount < 45;
-      if (isLikelyScanned) scannedPages.push(pageNumber);
+      if (isLikelyScanned) scannedPages.push(rp.pageNumber);
 
       const hasTableHint =
         /\b(tabela|quadro|comparativo)\b/i.test(normalized) ||
         normalized.split('\n').filter((line) => /\s{3,}|\t|\|/.test(line)).length >= 3;
 
       pages.push({
-        pageNumber,
+        pageNumber: rp.pageNumber,
         text: normalized,
         charCount,
         isLikelyScanned,

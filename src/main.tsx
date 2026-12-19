@@ -19,8 +19,25 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
         .catch(() => undefined);
     }
   } else {
+    let reloadedForSwUpdate = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (reloadedForSwUpdate) return;
+      reloadedForSwUpdate = true;
+      window.location.reload();
+    });
+
     window.addEventListener('load', () => {
-      void navigator.serviceWorker.register('./sw.js').catch(() => undefined);
+      void navigator.serviceWorker
+        .register('./sw.js', { updateViaCache: 'none' })
+        .then((reg) => {
+          void reg.update().catch(() => undefined);
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+              void reg.update().catch(() => undefined);
+            }
+          });
+        })
+        .catch(() => undefined);
     });
   }
 }
