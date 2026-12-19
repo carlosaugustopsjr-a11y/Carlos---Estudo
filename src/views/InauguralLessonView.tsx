@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Award,
@@ -118,6 +118,8 @@ export const InauguralLessonView: React.FC = () => {
   const {
     state,
     inauguralLesson,
+    saveInauguralVisit,
+    saveInauguralChallengeDraft,
     markInauguralChapterDone,
     recordInauguralFlashcardReview,
     submitInauguralChallenge,
@@ -130,6 +132,7 @@ export const InauguralLessonView: React.FC = () => {
   const [activeChapterId, setActiveChapterId] = useState<string>(
     inauguralLesson.lastVisitedChapterId || CHAPTERS[0].id
   );
+  const userNavigatedRef = useRef(false);
   const [selectedPillarId, setSelectedPillarId] = useState<string>(INSTITUTIONAL_PILLARS[0].id);
   const [expandedSubjectIds, setExpandedSubjectIds] = useState<string[]>(['regimento-interno']);
   const [expandedSyllabusIds, setExpandedSyllabusIds] = useState<string[]>([]);
@@ -147,6 +150,32 @@ export const InauguralLessonView: React.FC = () => {
   const [miniCardIdx, setMiniCardIdx] = useState<number>(0);
   const [miniCardFlipped, setMiniCardFlipped] = useState<boolean>(false);
 
+  // Hydrate cleanly if Google Drive cloud state arrives after initial mount
+  useEffect(() => {
+    if (
+      !userNavigatedRef.current &&
+      inauguralLesson.lastVisitedChapterId &&
+      inauguralLesson.lastVisitedChapterId !== activeChapterId
+    ) {
+      setActiveChapterId(inauguralLesson.lastVisitedChapterId);
+    }
+  }, [inauguralLesson.lastVisitedChapterId, activeChapterId]);
+
+  useEffect(() => {
+    if (inauguralLesson.challengeAnswers && Object.keys(inauguralLesson.challengeAnswers).length > 0) {
+      setChallengeAnswers((prev) => ({
+        ...inauguralLesson.challengeAnswers,
+        ...prev,
+      }));
+    }
+  }, [inauguralLesson.challengeAnswers]);
+
+  useEffect(() => {
+    if (inauguralLesson.challengeCompletedAt) {
+      setChallengeSubmitted(true);
+    }
+  }, [inauguralLesson.challengeCompletedAt]);
+
   const completedCount = inauguralLesson.completedChapterIds.length;
   const progressPct = Math.round((completedCount / CHAPTERS.length) * 100);
   const activeIdx = CHAPTERS.findIndex((c) => c.id === activeChapterId);
@@ -154,9 +183,11 @@ export const InauguralLessonView: React.FC = () => {
     INSTITUTIONAL_PILLARS.find((p) => p.id === selectedPillarId) ?? INSTITUTIONAL_PILLARS[0];
 
   const handleGoToChapter = (chapterId: string, markPreviousDone = false) => {
+    userNavigatedRef.current = true;
     if (markPreviousDone) {
       markInauguralChapterDone(activeChapterId);
     }
+    saveInauguralVisit(chapterId);
     setActiveChapterId(chapterId);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -1116,9 +1147,11 @@ export const InauguralLessonView: React.FC = () => {
                           <button
                             key={opt.id}
                             type="button"
-                            onClick={() =>
-                              setChallengeAnswers((prev) => ({ ...prev, [q.id]: opt.id }))
-                            }
+                            onClick={() => {
+                              const next = { ...challengeAnswers, [q.id]: opt.id };
+                              setChallengeAnswers(next);
+                              saveInauguralChallengeDraft(next);
+                            }}
                             className={`w-full text-left px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm transition-colors ${style}`}
                           >
                             <span className="font-mono font-semibold mr-2 uppercase">

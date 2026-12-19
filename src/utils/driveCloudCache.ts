@@ -52,25 +52,37 @@ function randomBoundary(): string {
   return `cq2027_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
 }
 
+// In-memory ID cache to turn every auto-save into a single fast PATCH (~150ms) instead of 3 Drive lookups
+let cachedAppFolderId: string | null = null;
+let cachedStateFileId: string | null = null;
+
+export function clearDriveCloudCacheIds(): void {
+  cachedAppFolderId = null;
+  cachedStateFileId = null;
+}
+
 async function findAppCacheFolderId(token: string): Promise<string | null> {
+  if (cachedAppFolderId) return cachedAppFolderId;
   const q = `name = '${escapeDriveQueryLiteral(APP_CLOUD_CACHE_FOLDER_NAME)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
   const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime)&pageSize=5`;
   const resp = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (resp.status === 401) {
+    clearDriveCloudCacheIds();
     throw new Error('Sessão Google Drive expirada. Reconecte para sincronizar.');
   }
   if (resp.status === 403) {
     throw new Error(
-      'Permissão de escrita do cache no Google Drive ainda não concedida. Clique em "Reconectar Drive" para autorizar a pasta de cache.'
+      'Permissão de escrita do cache no Google Drive ainda não concedida.'
     );
   }
   if (!resp.ok) {
     throw new Error(`Erro ao consultar pasta de cache no Google Drive (HTTP ${resp.status}).`);
   }
   const data = (await resp.json()) as { files?: Array<{ id: string }> };
-  return data.files?.[0]?.id ?? null;
+  cachedAppFolderId = data.files?.[0]?.id ?? null;
+  return cachedAppFolderId;
 }
 
 async function ensureAppCacheFolderId(token: string): Promise<string> {
@@ -92,8 +104,9 @@ async function ensureAppCacheFolderId(token: string): Promise<string> {
   });
 
   if (createResp.status === 401 || createResp.status === 403) {
+    clearDriveCloudCacheIds();
     throw new Error(
-      'Reconecte sua conta Google Drive para conceder permissão de gravação na pasta de cache do aplicativo.'
+      'Sessão Google Drive sem permissão ativa para gravação na pasta de cache.'
     );
   }
   if (!createResp.ok) {
@@ -103,6 +116,7 @@ async function ensureAppCacheFolderId(token: string): Promise<string> {
   }
 
   const created = (await createResp.json()) as { id: string };
+  cachedAppFolderId = created.id;
   return created.id;
 }
 
@@ -111,6 +125,9 @@ async function findFileInAppFolder(
   folderId: string,
   fileName: string
 ): Promise<{ id: string; modifiedTime?: string; size?: string } | null> {
+  if (fileName === APP_STATE_FILE_NAME && cachedStateFileId) {
+    return { id: cachedStateFileId };
+  }
   const q = `'${escapeDriveQueryLiteral(folderId)}' in parents and name = '${escapeDriveQueryLiteral(fileName)}' and trashed = false`;
   const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime,size)&pageSize=5`;
   const resp = await fetch(url, {
@@ -120,20 +137,27 @@ async function findFileInAppFolder(
   const data = (await resp.json()) as {
     files?: Array<{ id: string; modifiedTime?: string; size?: string }>;
   };
-  return data.files?.[0] ?? null;
+  const found = data.files?.[0] ?? null;
+  if (found && fileName === APP_STATE_FILE_NAME) {
+    cachedStateFileId = found.id;
+  }
+  return found;
 }
 
 async function upsertJsonInAppFolder(
   token: string,
   folderId: string,
   fileName: string,
-  jsonPayload: unknown
+  jsonPayload: unknown,
+  options?: { keepalive?: boolean }
 ): Promise<{ fileId: string; modifiedTime: string; sizeBytes: number }> {
   const jsonString = JSON.stringify(jsonPayload);
   const sizeBytes = new TextEncoder().encode(jsonString).byteLength;
   if (sizeBytes > 18 * 1024 * 1024) {
     throw new Error('Payload de cache excede o limite de 18 MB por arquivo.');
   }
+  // Browser fetch keepalive only supports payloads <= 60 KB
+  const safeKeepalive = Boolean(options?.keepalive && sizeBytes <= 58_000);
 
   const existing = await findFileInAppFolder(token, folderId, fileName);
   if (existing) {
@@ -146,12 +170,20 @@ async function upsertJsonInAppFolder(
           'Content-Type': 'application/json; charset=UTF-8',
         },
         body: jsonString,
+        keepalive: safeKeepalive,
       }
     );
+    if (patchResp.status === 404 && fileName === APP_STATE_FILE_NAME) {
+      // Cached file was deleted manually in Drive — reset cache and recreate cleanly
+      cachedStateFileId = null;
+      return upsertJsonInAppFolder(token, folderId, fileName, jsonPayload, options);
+    }
     if (!patchResp.ok) {
+      if (patchResp.status === 401) clearDriveCloudCacheIds();
       throw new Error(`Falha ao atualizar cache no Google Drive (HTTP ${patchResp.status}).`);
     }
     const updated = (await patchResp.json()) as { id: string; modifiedTime?: string };
+    if (fileName === APP_STATE_FILE_NAME) cachedStateFileId = updated.id;
     return {
       fileId: updated.id,
       modifiedTime: updated.modifiedTime ?? new Date().toISOString(),
@@ -186,12 +218,15 @@ async function upsertJsonInAppFolder(
         'Content-Type': `multipart/related; boundary=${boundary}`,
       },
       body: multipartBody,
+      keepalive: safeKeepalive,
     }
   );
   if (!postResp.ok) {
+    if (postResp.status === 401) clearDriveCloudCacheIds();
     throw new Error(`Falha ao criar arquivo de cache no Google Drive (HTTP ${postResp.status}).`);
   }
   const created = (await postResp.json()) as { id: string; modifiedTime?: string };
+  if (fileName === APP_STATE_FILE_NAME) cachedStateFileId = created.id;
   return {
     fileId: created.id,
     modifiedTime: created.modifiedTime ?? new Date().toISOString(),
@@ -231,7 +266,10 @@ export async function fetchDriveCloudCacheStatus(
   let hasStateFile = false;
   for (const f of files) {
     totalBytes += Number(f.size ?? 0) || 0;
-    if (f.name === APP_STATE_FILE_NAME) hasStateFile = true;
+    if (f.name === APP_STATE_FILE_NAME) {
+      hasStateFile = true;
+      cachedStateFileId = f.id;
+    }
     if (f.modifiedTime && (!lastModified || f.modifiedTime > lastModified)) {
       lastModified = f.modifiedTime;
     }
@@ -277,14 +315,21 @@ export async function loadStateFromDriveCloud(
 
 export async function saveStateToDriveCloud(
   token: string,
-  state: StudyAppState
+  state: StudyAppState,
+  options?: { keepalive?: boolean }
 ): Promise<DriveCloudSaveResult> {
   const folderId = await ensureAppCacheFolderId(token);
-  const saved = await upsertJsonInAppFolder(token, folderId, APP_STATE_FILE_NAME, {
-    app: 'Câmara Quest 2027',
-    savedAt: new Date().toISOString(),
-    state,
-  });
+  const saved = await upsertJsonInAppFolder(
+    token,
+    folderId,
+    APP_STATE_FILE_NAME,
+    {
+      app: 'Câmara Quest 2027',
+      savedAt: new Date().toISOString(),
+      state,
+    },
+    options
+  );
   return { ok: true, ...saved };
 }
 

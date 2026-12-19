@@ -39,15 +39,27 @@ export const DEC18_UNAVAILABILITY_EXCEPTION: CommitmentException = {
   dateKey: '2026-12-18',
   type: 'reagendamento_aprovado',
   reason:
-    'Horário livre hoje — disciplinas e aulas liberadas para estudar quando quiser, sem penalidade no Modo compromisso.',
+    'Dia 18/12 aberto sem penalidade — a meta de hoje foi somada ao dia 19/12 para você concluir os dias 18 e 19 juntos com tranquilidade.',
   createdAt: '2026-12-18T08:30:00-03:00',
+};
+
+export const DEC19_COMBINED_EXCEPTION: CommitmentException = {
+  id: 'exc-2026-12-19-combined-18-19',
+  dateKey: '2026-12-19',
+  type: 'reagendamento_aprovado',
+  reason:
+    'Mutirão combinado (18 + 19 dez) — ambos os dias permanecem abertos juntos no cronograma, sem qualquer penalidade no Modo compromisso.',
+  createdAt: '2026-12-18T17:00:00-03:00',
 };
 
 export function createInitialCommitmentState(): CommitmentState {
   return {
     config: { ...DEFAULT_COMMITMENT_CONFIG },
     penaltyLedger: [],
-    exceptions: [{ ...DEC18_UNAVAILABILITY_EXCEPTION }],
+    exceptions: [
+      { ...DEC18_UNAVAILABILITY_EXCEPTION },
+      { ...DEC19_COMBINED_EXCEPTION },
+    ],
     acknowledgedViolationIds: [],
     pendingPinViolationId: null,
     recoveryMissions: [],
@@ -56,9 +68,9 @@ export function createInitialCommitmentState(): CommitmentState {
 }
 
 /**
- * Ensures 2026-12-18 has fully flexible study timing ("estudar quando quiser"):
- * protected from Commitment Mode penalties, reverses any penalty accidentally created for that date,
- * keeps today's disciplines available without an artificial reduced-hour cap, and keeps all lessons unlocked.
+ * Ensures BOTH 2026-12-18 and 2026-12-19 stay open together without penalty:
+ * protected from Commitment Mode penalties, reverses any penalty accidentally created for either date,
+ * keeps disciplines available without an artificial reduced-hour cap, and keeps all lessons unlocked.
  */
 export function ensureDec18ProtectedAndUnlocked(state: StudyAppState): StudyAppState {
   const baseCommitment = state.commitment
@@ -80,16 +92,25 @@ export function ensureDec18ProtectedAndUnlocked(state: StudyAppState): StudyAppS
       }
     : createInitialCommitmentState();
 
-  const hasDec18Exception = baseCommitment.exceptions.some(
-    (ex) => ex.dateKey === '2026-12-18'
-  );
-  const exceptions = hasDec18Exception
-    ? baseCommitment.exceptions.map((ex) =>
-        ex.id === DEC18_UNAVAILABILITY_EXCEPTION.id
-          ? { ...ex, reason: DEC18_UNAVAILABILITY_EXCEPTION.reason }
+  let exceptions = [...baseCommitment.exceptions];
+
+  const hasDec18Exception = exceptions.some((ex) => ex.dateKey === '2026-12-18');
+  exceptions = hasDec18Exception
+    ? exceptions.map((ex) =>
+        ex.id === DEC18_UNAVAILABILITY_EXCEPTION.id || ex.dateKey === '2026-12-18'
+          ? { ...ex, type: 'reagendamento_aprovado' as const, reason: DEC18_UNAVAILABILITY_EXCEPTION.reason }
           : ex
       )
-    : [{ ...DEC18_UNAVAILABILITY_EXCEPTION }, ...baseCommitment.exceptions];
+    : [{ ...DEC18_UNAVAILABILITY_EXCEPTION }, ...exceptions];
+
+  const hasDec19Exception = exceptions.some((ex) => ex.dateKey === '2026-12-19');
+  exceptions = hasDec19Exception
+    ? exceptions.map((ex) =>
+        ex.id === DEC19_COMBINED_EXCEPTION.id || ex.dateKey === '2026-12-19'
+          ? { ...ex, type: 'reagendamento_aprovado' as const, reason: DEC19_COMBINED_EXCEPTION.reason }
+          : ex
+      )
+    : [{ ...DEC19_COMBINED_EXCEPTION }, ...exceptions];
 
   const nextScheduleOverrides = { ...(state.scheduleOverrides ?? {}) };
   const existingDec18Min = nextScheduleOverrides['2026-12-18'];
@@ -110,15 +131,16 @@ export function ensureDec18ProtectedAndUnlocked(state: StudyAppState): StudyAppS
     },
   };
 
-  // If any active penalty was previously recorded for 2026-12-18, reverse it cleanly and clear PIN lock
-  const activeDec18Penalty = nextState.commitment?.penaltyLedger.find(
-    (p) => p.dateKey === '2026-12-18' && p.exceptionStatus === 'ativa'
+  // If any active penalty was previously recorded for 2026-12-18 or 2026-12-19, reverse it cleanly and clear PIN lock
+  const protectedDates = new Set(['2026-12-18', '2026-12-19']);
+  const activeProtectedPenalties = (nextState.commitment?.penaltyLedger ?? []).filter(
+    (p) => protectedDates.has(p.dateKey) && p.exceptionStatus === 'ativa'
   );
-  if (activeDec18Penalty) {
+  for (const penalty of activeProtectedPenalties) {
     const reversed = reverseCommitmentPenaltyEntry(
       nextState,
-      activeDec18Penalty.id,
-      'Horário livre configurado em 18/12/2026 — disciplinas liberadas para estudar quando quiser, penalidade removida e XP restaurado.'
+      penalty.id,
+      'Dias 18 e 19/12/2026 abertos juntos sem penalidade — cronograma ajustado e XP preservado.'
     );
     nextState = reversed.nextState;
   }

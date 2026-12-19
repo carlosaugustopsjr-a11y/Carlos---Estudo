@@ -33,9 +33,10 @@ const provider = new GoogleAuthProvider();
 for (const scope of SCOPES) {
   provider.addScope(scope);
 }
-// Use login_hint ONLY (never force prompt: 'select_account' or 'consent') so returning sessions stay frictionless
+// Use login_hint + include_granted_scopes (never force prompt: 'select_account' or 'consent') so all Drive permissions stay active seamlessly
 provider.setCustomParameters({
   login_hint: AUTHORIZED_USER_EMAIL,
+  include_granted_scopes: 'true',
 });
 
 // Strict in-memory token storage (never persisted in localStorage or sessionStorage)
@@ -66,6 +67,7 @@ interface GoogleIdentityNamespace {
         scope: string;
         hint?: string;
         prompt?: string;
+        include_granted_scopes?: boolean;
         callback: (response: GisTokenResponse) => void;
         error_callback?: (err: { type?: string; message?: string }) => void;
       }) => GisTokenClient;
@@ -277,6 +279,9 @@ export function initDriveAuth(
       tokenExpiresAt = 0;
       clearRefreshTimer();
       onAuthDisconnected?.(null, null);
+      if (!isSigningIn && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+        void trySilentDriveTokenRefresh();
+      }
     }
   });
 

@@ -358,23 +358,15 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                   type="button"
                   onClick={() => void connectDriveAccount()}
                   disabled={driveAuthLoading}
-                  title={
-                    isSessionAuthorized
-                      ? 'Sessão pessoal ativa · Clique para sincronizar o Google Drive agora caso o navegador tenha bloqueado a renovação automática'
-                      : 'Ativar sincronização contínua e salvar caches no Google Drive'
-                  }
-                  className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[#D3BFEF] dark:border-[#49376B] bg-[#E9DFF8]/70 dark:bg-[#2D2340] text-[#5A3D8A] dark:text-[#D5C0FA] text-xs font-medium hover:bg-[#E9DFF8] transition-colors whitespace-nowrap"
+                  title="Sincronizar biblioteca e progresso com o Google Drive"
+                  className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[#E5E7F0] dark:border-[#2C3044] bg-white dark:bg-[#1A1C28] text-[#4F5A70] dark:text-[#B9C5DA] text-xs font-medium hover:border-[#9674C4] hover:text-[#252638] dark:hover:text-[#F1F2F8] transition-colors whitespace-nowrap"
                 >
                   {driveAuthLoading ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                   ) : (
                     <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                   )}
-                  <span>
-                    {isSessionAuthorized || driveRememberedEmail
-                      ? 'Sincronizar Drive'
-                      : 'Conectar Drive'}
-                  </span>
+                  <span>Sincronizar Drive</span>
                 </button>
               )
             )}

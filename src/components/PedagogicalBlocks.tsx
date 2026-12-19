@@ -1,6 +1,16 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  GraduationCap,
+  Table2,
+  XCircle,
+} from 'lucide-react';
 import type {
+  CebraspeAnswer,
   ComparativeTable,
   ExpandableExample,
   GlossaryTerm,
@@ -9,6 +19,7 @@ import type {
   PedagogicalBlockType,
   SourceReference,
 } from '../types/study';
+import type { WorkedCebraspeExample } from '../data/lessonPedagogyEnrichment';
 import { SourceReferenceBar } from './SourceReferenceBar';
 
 export interface BlockSourceContext {
@@ -378,22 +389,31 @@ export const InteractiveMindMap: React.FC<{
 
 export const ComparativeTableView: React.FC<{
   table: ComparativeTable;
+  cebraspeTrap?: string;
   sourceContext?: BlockSourceContext;
   highlighted?: boolean;
-}> = ({ table, sourceContext, highlighted = false }) => (
+}> = ({ table, cebraspeTrap, sourceContext, highlighted = false }) => (
   <div
     id={sourceContext?.returnAnchorId}
-    className={`rounded-2xl border border-[#E5E7F0] dark:border-[#2C3044] overflow-hidden bg-white dark:bg-[#1A1C28] transition-all ${
+    className={`rounded-2xl border border-[#D4C4EC] dark:border-[#3D3158] overflow-hidden bg-white dark:bg-[#1A1C28] transition-all ${
       highlighted ? 'ring-2 ring-[#9674C4]' : ''
     }`}
   >
-    <div className="px-4 py-3 bg-[#F3F4F9] dark:bg-[#222536] border-b border-[#E5E7F0] dark:border-[#2C3044]">
-      <h4 className="text-xs font-semibold">{table.title}</h4>
+    <div className="px-4 py-3 bg-[#E9DFF8]/65 dark:bg-[#2A223C] border-b border-[#D4C4EC] dark:border-[#3D3158] flex items-center justify-between gap-2">
+      <div className="flex items-center gap-2">
+        <Table2 className="w-4 h-4 text-[#7B58AD] dark:text-[#C5AEED] shrink-0" />
+        <h4 className="text-xs sm:text-sm font-semibold text-[#252638] dark:text-[#F1F2F8]">
+          {table.title}
+        </h4>
+      </div>
+      <span className="text-[10px] font-semibold uppercase tracking-wide text-[#7B58AD] dark:text-[#C5AEED] shrink-0">
+        Para não confundir
+      </span>
     </div>
     <div className="overflow-x-auto">
       <table className="w-full text-left border-collapse text-xs sm:text-sm">
         <thead>
-          <tr className="border-b border-[#E5E7F0] dark:border-[#2C3044] text-[#697386] dark:text-[#A1A8BD]">
+          <tr className="border-b border-[#E5E7F0] dark:border-[#2C3044] bg-[#F8F9FC] dark:bg-[#151722] text-[#5B4584] dark:text-[#C5AEED]">
             {table.headers.map((h, i) => (
               <th key={i} className="px-4 py-2.5 font-semibold whitespace-nowrap">
                 {h}
@@ -403,12 +423,17 @@ export const ComparativeTableView: React.FC<{
         </thead>
         <tbody className="divide-y divide-[#E5E7F0] dark:divide-[#2C3044]">
           {table.rows.map((row, rIdx) => (
-            <tr key={rIdx} className="hover:bg-[#F8F9FC] dark:hover:bg-[#222536]/50">
+            <tr
+              key={rIdx}
+              className="odd:bg-white even:bg-[#FAFBFD] dark:odd:bg-[#1A1C28] dark:even:bg-[#161824] hover:bg-[#F3EEFB]/40 dark:hover:bg-[#222536]/60"
+            >
               {row.map((cell, cIdx) => (
                 <td
                   key={cIdx}
-                  className={`px-4 py-3 align-top ${
-                    cIdx === 0 ? 'font-medium text-[#252638] dark:text-[#F1F2F8]' : 'text-[#4A5268] dark:text-[#C8CEE0]'
+                  className={`px-4 py-3 align-top leading-relaxed ${
+                    cIdx === 0
+                      ? 'font-semibold text-[#252638] dark:text-[#F1F2F8]'
+                      : 'text-[#4A5268] dark:text-[#C8CEE0]'
                   }`}
                 >
                   {cell}
@@ -419,6 +444,15 @@ export const ComparativeTableView: React.FC<{
         </tbody>
       </table>
     </div>
+    {cebraspeTrap && (
+      <div className="px-4 py-3 bg-[#FEF9C3]/65 dark:bg-[#332B19] border-t border-[#FDE047]/70 dark:border-[#5D4D28] text-xs text-[#5B4716] dark:text-[#F5E09B] flex items-start gap-2">
+        <AlertTriangle className="w-4 h-4 text-[#B45309] dark:text-[#FACC15] shrink-0 mt-0.5" />
+        <span>
+          <strong>Pegadinha Cebraspe: </strong>
+          {cebraspeTrap}
+        </span>
+      </div>
+    )}
     {table.sourceReferences && table.sourceReferences.length > 0 && (
       <div className="px-4 pb-3 pt-1 border-t border-[#E5E7F0] dark:border-[#2C3044]">
         <SourceReferenceBar
@@ -430,6 +464,139 @@ export const ComparativeTableView: React.FC<{
     )}
   </div>
 );
+
+export const WorkedCebraspeExampleCard: React.FC<{
+  example: WorkedCebraspeExample;
+}> = ({ example }) => {
+  const [userChoice, setUserChoice] = useState<CebraspeAnswer | null>(null);
+  const [revealed, setRevealed] = useState(false);
+
+  const isCorrect = userChoice !== null && userChoice === example.answer;
+
+  return (
+    <div className="rounded-2xl border border-[#C5DCF6] dark:border-[#2B405A] bg-[#F4F9FF] dark:bg-[#152030] overflow-hidden">
+      <div className="px-4 sm:px-5 py-3 bg-[#DCEBFA]/80 dark:bg-[#1D2D42] border-b border-[#C5DCF6] dark:border-[#2B405A] flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <GraduationCap className="w-4 h-4 text-[#235487] dark:text-[#9AC7F5] shrink-0" />
+          <span className="text-xs font-bold text-[#1E446B] dark:text-[#CBE3FA]">
+            Exemplo Resolvido · Formato da Prova Cebraspe (Certo / Errado)
+          </span>
+        </div>
+        <span className="text-[11px] font-medium text-[#3B5B80] dark:text-[#9AC7F5]">
+          {example.topicLabel}
+        </span>
+      </div>
+
+      <div className="p-4 sm:p-5 space-y-4">
+        <p className="font-reading text-[15px] leading-relaxed text-[#1F2436] dark:text-[#EDF1F8] bg-white dark:bg-[#1A1C28] rounded-xl border border-[#DCE6F5] dark:border-[#2C3A50] p-4">
+          “{example.statement}”
+        </p>
+
+        {/* Interactive Self-Test or Instant Reveal */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setUserChoice('CERTO');
+              setRevealed(true);
+            }}
+            className={`px-3.5 py-2 rounded-xl text-xs font-semibold border transition-colors ${
+              userChoice === 'CERTO'
+                ? example.answer === 'CERTO'
+                  ? 'bg-[#2A7B55] text-white border-[#2A7B55]'
+                  : 'bg-[#B54768] text-white border-[#B54768]'
+                : 'bg-white dark:bg-[#1A1C28] border-[#C5DCF6] dark:border-[#2C3A50] hover:border-[#9674C4]'
+            }`}
+          >
+            Testar: CERTO
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setUserChoice('ERRADO');
+              setRevealed(true);
+            }}
+            className={`px-3.5 py-2 rounded-xl text-xs font-semibold border transition-colors ${
+              userChoice === 'ERRADO'
+                ? example.answer === 'ERRADO'
+                  ? 'bg-[#2A7B55] text-white border-[#2A7B55]'
+                  : 'bg-[#B54768] text-white border-[#B54768]'
+                : 'bg-white dark:bg-[#1A1C28] border-[#C5DCF6] dark:border-[#2C3A50] hover:border-[#9674C4]'
+            }`}
+          >
+            Testar: ERRADO
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setRevealed((r) => !r)}
+            className="ml-auto px-3 py-2 rounded-xl text-xs font-semibold text-[#1E446B] dark:text-[#9AC7F5] hover:bg-[#DCEBFA]/70 dark:hover:bg-[#22364F] inline-flex items-center gap-1.5 transition-colors"
+          >
+            <Eye className="w-3.5 h-3.5" />
+            <span>{revealed ? 'Ocultar resolução' : 'Ver gabarito e resolução passo a passo'}</span>
+          </button>
+        </div>
+
+        {/* Step-by-Step Worked Solution */}
+        {revealed && (
+          <div className="rounded-xl bg-white dark:bg-[#1A1C28] border border-[#DCE6F5] dark:border-[#2C3A50] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold ${
+                    example.answer === 'CERTO'
+                      ? 'bg-[#D9F2E5] dark:bg-[#183029] text-[#1D5C3E] dark:text-[#98E2BD]'
+                      : 'bg-[#F8DFE7] dark:bg-[#36202A] text-[#8E2647] dark:text-[#F5B4C7]'
+                  }`}
+                >
+                  Gabarito Oficial: {example.answer}
+                </span>
+                {userChoice && (
+                  <span
+                    className={`text-xs font-semibold inline-flex items-center gap-1 ${
+                      isCorrect
+                        ? 'text-[#2A7B55] dark:text-[#8BE0B5]'
+                        : 'text-[#B54768] dark:text-[#F3B0C4]'
+                    }`}
+                  >
+                    {isCorrect ? (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Você acertou!</span>
+                      </>
+                    ) : (
+                      <>
+                        <XCircle className="w-3.5 h-3.5" />
+                        <span>Você marcou {userChoice} — veja o porquê abaixo:</span>
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-1.5 text-xs leading-relaxed text-[#252638] dark:text-[#ECEEF6]">
+              {example.stepByStep.map((step, i) => (
+                <p key={i}>{step}</p>
+              ))}
+            </div>
+
+            <div className="rounded-lg bg-[#FEF9C3]/65 dark:bg-[#332B19] border border-[#FDE047]/65 dark:border-[#5D4D28] px-3 py-2 text-xs text-[#5B4716] dark:text-[#F5E09B]">
+              <strong>Ponto de atenção na prova: </strong>
+              {example.trapAlert}
+            </div>
+
+            <p className="text-[11px] text-[#697386] dark:text-[#A1A8BD]">
+              <strong>Fundamento: </strong>
+              {example.legalBasis}
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
 
 export const ExpandableExampleCard: React.FC<{
   example: ExpandableExample;

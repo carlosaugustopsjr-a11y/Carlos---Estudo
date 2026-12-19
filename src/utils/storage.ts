@@ -31,15 +31,31 @@ function openDatabase(): Promise<IDBDatabase> {
   });
 }
 
+const COMPACT_PROGRESS_KEY = 'camara_quest_2027_progress_v1';
+
 export function loadStateFromLocalStorage(): StudyAppState | null {
   try {
     const raw = localStorage.getItem(LOCAL_STATE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as StudyAppState;
-    if (!parsed || typeof parsed !== 'object' || !parsed.settings || !Array.isArray(parsed.subjects)) {
-      return null;
+    let base: StudyAppState | null = null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as StudyAppState;
+      if (parsed && typeof parsed === 'object' && parsed.settings && Array.isArray(parsed.subjects)) {
+        base = parsed;
+      }
     }
-    return parsed;
+    const compactRaw = localStorage.getItem(COMPACT_PROGRESS_KEY);
+    if (compactRaw && base) {
+      const compact = JSON.parse(compactRaw) as Partial<StudyAppState>;
+      return {
+        ...base,
+        ...compact,
+        inauguralLesson: compact.inauguralLesson ?? base.inauguralLesson,
+        lessonProgress: { ...(base.lessonProgress ?? {}), ...(compact.lessonProgress ?? {}) },
+        dailyLogs: { ...(base.dailyLogs ?? {}), ...(compact.dailyLogs ?? {}) },
+        essays: { ...(base.essays ?? {}), ...(compact.essays ?? {}) },
+      };
+    }
+    return base;
   } catch {
     return null;
   }
@@ -50,11 +66,48 @@ export function saveStateToLocalStorage(
   options?: { mirrorIndexedDb?: boolean }
 ): void {
   const mirrorIndexedDb = options?.mirrorIndexedDb ?? false;
+
+  // Always save an ultra-tiny (<30KB) progress checkpoint so Aula Inaugural, lesson progress,
+  // XP, essays, and annotations NEVER vanish on reload even if full state exceeds 5MB quota
   try {
-    localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(state));
-  } catch (err) {
-    console.warn('Falha ao gravar no localStorage:', err);
+    const compactProgress: Partial<StudyAppState> = {
+      xp: state.xp,
+      streakDays: state.streakDays,
+      longestStreak: state.longestStreak,
+      lastActiveDate: state.lastActiveDate,
+      inauguralLesson: state.inauguralLesson,
+      lessonProgress: state.lessonProgress,
+      dailyLogs: state.dailyLogs,
+      essays: state.essays,
+      pdfAnnotations: state.pdfAnnotations,
+      pdfBookmarks: state.pdfBookmarks,
+      achievements: state.achievements,
+      commitment: state.commitment,
+      scheduleOverrides: state.scheduleOverrides,
+      settings: state.settings,
+    };
+    localStorage.setItem(COMPACT_PROGRESS_KEY, JSON.stringify(compactProgress));
+  } catch {
+    // ignore
   }
+
+  try {
+    const serialized = JSON.stringify(state);
+    // Keep PC footprint lightweight: only write full snapshot if under 3.5 MB; otherwise rely on Google Drive cloud + compact checkpoint
+    if (serialized.length <= 3_500_000) {
+      localStorage.setItem(LOCAL_STATE_KEY, serialized);
+    } else {
+      // Save slimmed state (without giant extracted chapter paragraphs that live on Google Drive)
+      const slimmed: StudyAppState = {
+        ...state,
+        lessons: state.lessons.filter((l) => l.origin === 'demonstracao'),
+      };
+      localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(slimmed));
+    }
+  } catch (err) {
+    console.warn('localStorage cheio — mantendo progresso no checkpoint compacto e na nuvem Google Drive:', err);
+  }
+
   if (!mirrorIndexedDb) return;
   // Mirror snapshot asynchronously in IndexedDB only when offline mode / offline packs need local durability
   openDatabase()

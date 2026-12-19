@@ -2,5 +2,5 @@
   "name": "Câmara Quest 2027",
   "description": "Plataforma gamificada de preparação para o concurso da Câmara dos Deputados — Analista Legislativo (Comunicação Social / Jornalismo, Cebraspe).",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

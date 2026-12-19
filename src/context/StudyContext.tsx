@@ -88,6 +88,7 @@ import {
 } from '../utils/googleDriveAuth';
 import { launchSubtleConfetti, playFeedbackSound } from '../utils/sound';
 import {
+  clearDriveCloudCacheIds,
   deleteExtractedFromDriveCloud,
   fetchDriveCloudCacheStatus,
   loadExtractedFromDriveCloud,
@@ -96,6 +97,7 @@ import {
   saveStateToDriveCloud,
   type DriveCloudCacheStatus,
 } from '../utils/driveCloudCache';
+import { mergeCloudAndLocalState } from '../utils/cloudStateMerge';
 import {
   DriveApiError,
   extractPdfInBrowser,
@@ -348,6 +350,8 @@ interface StudyContextValue {
 
   // Phase 3: Inaugural Lesson (Aula 00) — never counts as mandatory day or inflates official readiness
   inauguralLesson: InauguralLessonState;
+  saveInauguralVisit: (chapterId: string) => void;
+  saveInauguralChallengeDraft: (answers: Record<string, string>) => void;
   markInauguralChapterDone: (chapterId: string) => void;
   recordInauguralFlashcardReview: (cardId: string) => void;
   submitInauguralChallenge: (answers: Record<string, string>, score: number, total: number) => void;
@@ -705,6 +709,11 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [downloadProgressLabel, setDownloadProgressLabel] = useState<string | null>(null);
   const cloudSyncTimerRef = useRef<number | null>(null);
   const skipNextCloudPushRef = useRef<boolean>(false);
+  const latestStateRef = useRef<StudyAppState>(state);
+  latestStateRef.current = state;
+  const hasPendingCloudDirtyRef = useRef<boolean>(false);
+  const folderScannedThisSessionRef = useRef<boolean>(false);
+  const isFirstCloudRenderRef = useRef<boolean>(true);
 
   const offlineMode = Boolean(state.settings.offlineMode);
   const offlineSubjectPacks = state.offlineSubjectPacks ?? {};
@@ -724,7 +733,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const pcStats = await getLocalPcCacheStats();
     setLocalPcCacheStats(pcStats);
     const token = getDriveAccessToken();
-    if (token && !state.settings.offlineMode) {
+    if (token && !latestStateRef.current.settings.offlineMode) {
       try {
         const cloud = await fetchDriveCloudCacheStatus(token);
         setDriveCloudCacheStats(cloud);
@@ -732,13 +741,13 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         // silent refresh
       }
     }
-  }, [state.settings.offlineMode]);
+  }, []);
 
   useEffect(() => {
     void getLocalPcCacheStats().then(setLocalPcCacheStats);
   }, []);
 
-  // Persist lightweight recovery state; only mirror heavy IndexedDB snapshots when offline mode or offline packs are active
+  // Persist tiny recovery checkpoint locally; never bloat PC storage when online
   useEffect(() => {
     const hasOfflinePacks = Object.keys(state.offlineSubjectPacks ?? {}).length > 0;
     saveStateToLocalStorage(state, {
@@ -746,44 +755,53 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
   }, [state]);
 
-  // Automatic debounced cloud save to Google Drive whenever connected & online (keeps caches on Google Drive!)
+  // Automatic fast cloud save (600ms debounce) to Google Drive — always active when online
   useEffect(() => {
     if (offlineMode) {
       setCloudSyncStatus('offline');
       return;
     }
-    const token = getDriveAccessToken();
-    if (!driveConnected || !token) {
-      setCloudSyncStatus('disconnected');
-      return;
-    }
-    if (state.settings.driveCloudCacheEnabled === false) {
+    if (isFirstCloudRenderRef.current) {
+      isFirstCloudRenderRef.current = false;
       return;
     }
     if (skipNextCloudPushRef.current) {
       skipNextCloudPushRef.current = false;
       return;
     }
+    if (!driveConnected) {
+      setCloudSyncStatus('disconnected');
+      return;
+    }
+
+    hasPendingCloudDirtyRef.current = true;
 
     if (cloudSyncTimerRef.current) {
       window.clearTimeout(cloudSyncTimerRef.current);
     }
 
     cloudSyncTimerRef.current = window.setTimeout(async () => {
-      const activeToken = getDriveAccessToken();
-      if (!activeToken || state.settings.offlineMode) return;
+      if (latestStateRef.current.settings.offlineMode) return;
+      let activeToken = getDriveAccessToken();
+      if (!activeToken) {
+        activeToken = await trySilentDriveTokenRefresh();
+      }
+      if (!activeToken) {
+        setCloudSyncStatus('disconnected');
+        return;
+      }
       setCloudSyncStatus('syncing');
       try {
-        const saved = await saveStateToDriveCloud(activeToken, state);
+        const snapshot = latestStateRef.current;
+        const saved = await saveStateToDriveCloud(activeToken, snapshot);
+        hasPendingCloudDirtyRef.current = false;
         setLastCloudSyncAt(saved.modifiedTime);
         setCloudSyncStatus('synced');
-        const status = await fetchDriveCloudCacheStatus(activeToken).catch(() => null);
-        if (status) setDriveCloudCacheStats(status);
       } catch (err) {
-        console.warn('Falha na sincronização automática de cache no Google Drive:', err);
+        console.warn('Falha na sincronização automática no Google Drive:', err);
         setCloudSyncStatus('error');
       }
-    }, 2400);
+    }, 600);
 
     return () => {
       if (cloudSyncTimerRef.current) {
@@ -791,6 +809,39 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     };
   }, [state, driveConnected, offlineMode]);
+
+  // Flush any unsaved changes immediately to Google Drive when switching tabs or closing the page
+  useEffect(() => {
+    const flushCloudImmediately = () => {
+      if (!hasPendingCloudDirtyRef.current) return;
+      if (latestStateRef.current.settings.offlineMode) return;
+      const activeToken = getDriveAccessToken();
+      if (!activeToken) return;
+      hasPendingCloudDirtyRef.current = false;
+      if (cloudSyncTimerRef.current) {
+        window.clearTimeout(cloudSyncTimerRef.current);
+        cloudSyncTimerRef.current = null;
+      }
+      void saveStateToDriveCloud(activeToken, latestStateRef.current, {
+        keepalive: true,
+      }).catch(() => {
+        hasPendingCloudDirtyRef.current = true;
+      });
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushCloudImmediately();
+      }
+    };
+
+    window.addEventListener('pagehide', flushCloudImmediately);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushCloudImmediately);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
 
   const randomMotivation = useCallback(() => {
     return MOTIVATIONAL_MESSAGES_PT[
@@ -2907,62 +2958,67 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         tone: 'mint',
       });
 
-      // 1. Check cloud-saved state in Google Drive; restore automatically if local session is clean
+      // 1. Lossless additive merge between cloud-saved state in Google Drive and current session
       setCloudSyncStatus('syncing');
       try {
         const cloudResult = await loadStateFromDriveCloud(accessToken);
         if (cloudResult.found && cloudResult.state) {
           const remoteState = cloudResult.state;
-          const localHasRealProgress =
-            state.xp > 0 ||
-            (state.pdfAnnotations?.length ?? 0) > 0 ||
-            state.lessons.some((l) => l.origin !== 'demonstracao') ||
-            state.libraryDocuments.some((d) => d.sourceType === 'google_drive');
-          const remoteHasSavedData =
-            (remoteState.xp ?? 0) > state.xp ||
-            (remoteState.pdfAnnotations?.length ?? 0) > (state.pdfAnnotations?.length ?? 0) ||
-            (remoteState.lessons?.length ?? 0) > state.lessons.length ||
-            (remoteState.lessons ?? []).some((l) => l.origin !== 'demonstracao') ||
-            (remoteState.libraryDocuments?.length ?? 0) > state.libraryDocuments.length ||
-            (remoteState.flashcards?.length ?? 0) > state.flashcards.length;
+          const localSnapshot = latestStateRef.current;
+          const { merged: rawMerged, shouldPushMergedBack: localAhead } =
+            mergeCloudAndLocalState(localSnapshot, remoteState);
+          const merged = ensureDec18ProtectedAndUnlocked(rawMerged);
+          const finalMerged: StudyAppState = {
+            ...merged,
+            settings: {
+              ...merged.settings,
+              driveAuthorized: true,
+              driveAutoSyncOnOpen: true,
+              driveCloudCacheEnabled: true,
+              offlineMode: false,
+              freeLessonAccess: true,
+              driveConnectedEmail: user.email ?? merged.settings.driveConnectedEmail,
+            },
+            offlineSubjectPacks: localSnapshot.offlineSubjectPacks ?? {},
+          };
 
-          if (!localHasRealProgress && remoteHasSavedData) {
+          if (!localAhead) {
             skipNextCloudPushRef.current = true;
-            setState((prev) =>
-              ensureDec18ProtectedAndUnlocked({
-                ...prev,
-                ...remoteState,
-                settings: {
-                  ...prev.settings,
-                  ...(remoteState.settings ?? {}),
-                  driveAuthorized: true,
-                  driveAutoSyncOnOpen: true,
-                  driveCloudCacheEnabled: true,
-                  offlineMode: false,
-                  freeLessonAccess: true,
-                  driveConnectedEmail: user.email ?? undefined,
-                },
-                offlineSubjectPacks: prev.offlineSubjectPacks ?? {},
-              })
-            );
-            pushToast({
-              title: 'Progresso e aulas restaurados do Google Drive',
-              description:
-                'Suas aulas geradas, anotações e histórico salvos na nuvem foram carregados automaticamente.',
-              tone: 'mint',
-            });
           }
+          setState(finalMerged);
+
+          if (localAhead) {
+            const pushed = await saveStateToDriveCloud(accessToken, finalMerged);
+            hasPendingCloudDirtyRef.current = false;
+            setLastCloudSyncAt(pushed.modifiedTime);
+          } else {
+            setLastCloudSyncAt(cloudResult.modifiedTime ?? new Date().toISOString());
+          }
+
+          pushToast({
+            title: 'Progresso sincronizado com o Google Drive',
+            description:
+              'Suas aulas, Aula Inaugural, anotações e histórico foram combinados com segurança na nuvem.',
+            tone: 'mint',
+          });
+        } else {
+          // No cloud file yet — push current session immediately so Drive becomes the source of truth
+          const pushed = await saveStateToDriveCloud(accessToken, latestStateRef.current);
+          hasPendingCloudDirtyRef.current = false;
+          setLastCloudSyncAt(pushed.modifiedTime);
         }
         const status = await fetchDriveCloudCacheStatus(accessToken).catch(() => null);
         if (status) setDriveCloudCacheStats(status);
-        setLastCloudSyncAt(cloudResult.modifiedTime ?? new Date().toISOString());
         setCloudSyncStatus('synced');
       } catch {
         setCloudSyncStatus('error');
       }
 
-      // 2. Always run incremental Drive folder scan immediately upon connection
-      await syncGoogleDriveFolder(accessToken, user.email ?? undefined);
+      // 2. Run incremental Drive folder scan once per session upon connection
+      if (!folderScannedThisSessionRef.current) {
+        folderScannedThisSessionRef.current = true;
+        await syncGoogleDriveFolder(accessToken, user.email ?? undefined);
+      }
     } catch (err) {
       const message =
         err instanceof Error
@@ -2977,19 +3033,11 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } finally {
       setDriveAuthLoading(false);
     }
-  }, [
-    pushToast,
-    syncGoogleDriveFolder,
-    state.xp,
-    state.pdfAnnotations?.length,
-    state.lessons,
-    state.libraryDocuments,
-    state.flashcards.length,
-  ]);
+  }, [pushToast, syncGoogleDriveFolder]);
 
-  // Automatic silent background sync whenever GIS renews the Drive token on reload/wake
+  // Automatic silent background sync once per session when GIS renews the Drive token
   useEffect(() => {
-    if (!driveConnected || state.settings.offlineMode || silentAutoSyncedRef.current) {
+    if (!driveConnected || offlineMode || silentAutoSyncedRef.current) {
       return;
     }
     const token = getDriveAccessToken();
@@ -3004,46 +3052,47 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const cloudResult = await loadStateFromDriveCloud(token);
         if (!cancelled && cloudResult.found && cloudResult.state) {
           const remoteState = cloudResult.state;
-          const localHasRealProgress =
-            state.xp > 0 ||
-            (state.pdfAnnotations?.length ?? 0) > 0 ||
-            state.lessons.some((l) => l.origin !== 'demonstracao') ||
-            state.libraryDocuments.some((d) => d.sourceType === 'google_drive');
-          const remoteHasSavedData =
-            (remoteState.xp ?? 0) > state.xp ||
-            (remoteState.pdfAnnotations?.length ?? 0) > (state.pdfAnnotations?.length ?? 0) ||
-            (remoteState.lessons?.length ?? 0) > state.lessons.length ||
-            (remoteState.lessons ?? []).some((l) => l.origin !== 'demonstracao') ||
-            (remoteState.libraryDocuments?.length ?? 0) > state.libraryDocuments.length ||
-            (remoteState.flashcards?.length ?? 0) > state.flashcards.length;
+          const localSnapshot = latestStateRef.current;
+          const { merged: rawMerged, shouldPushMergedBack: localAhead } =
+            mergeCloudAndLocalState(localSnapshot, remoteState);
+          const merged = ensureDec18ProtectedAndUnlocked(rawMerged);
+          const finalMerged: StudyAppState = {
+            ...merged,
+            settings: {
+              ...merged.settings,
+              driveAuthorized: true,
+              driveAutoSyncOnOpen: true,
+              driveCloudCacheEnabled: true,
+              offlineMode: false,
+              freeLessonAccess: true,
+              driveConnectedEmail: driveUser?.email ?? merged.settings.driveConnectedEmail,
+            },
+            offlineSubjectPacks: localSnapshot.offlineSubjectPacks ?? {},
+          };
 
-          if (!localHasRealProgress && remoteHasSavedData) {
+          if (!localAhead) {
             skipNextCloudPushRef.current = true;
-            setState((prev) =>
-              ensureDec18ProtectedAndUnlocked({
-                ...prev,
-                ...remoteState,
-                settings: {
-                  ...prev.settings,
-                  ...(remoteState.settings ?? {}),
-                  driveAuthorized: true,
-                  driveAutoSyncOnOpen: true,
-                  driveCloudCacheEnabled: true,
-                  offlineMode: false,
-                  freeLessonAccess: true,
-                  driveConnectedEmail: driveUser?.email ?? prev.settings.driveConnectedEmail,
-                },
-                offlineSubjectPacks: prev.offlineSubjectPacks ?? {},
-              })
-            );
           }
+          setState(finalMerged);
+
+          if (localAhead) {
+            const pushed = await saveStateToDriveCloud(token, finalMerged);
+            hasPendingCloudDirtyRef.current = false;
+            if (!cancelled) setLastCloudSyncAt(pushed.modifiedTime);
+          } else if (!cancelled) {
+            setLastCloudSyncAt(cloudResult.modifiedTime ?? new Date().toISOString());
+          }
+        } else if (!cancelled) {
+          const pushed = await saveStateToDriveCloud(token, latestStateRef.current);
+          hasPendingCloudDirtyRef.current = false;
+          setLastCloudSyncAt(pushed.modifiedTime);
         }
+
         const status = await fetchDriveCloudCacheStatus(token).catch(() => null);
         if (!cancelled && status) {
           setDriveCloudCacheStats(status);
         }
         if (!cancelled) {
-          setLastCloudSyncAt(cloudResult.modifiedTime ?? new Date().toISOString());
           setCloudSyncStatus('synced');
         }
       } catch {
@@ -3052,7 +3101,12 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       }
 
-      if (!cancelled && state.settings.driveAutoSyncOnOpen !== false) {
+      if (
+        !cancelled &&
+        !folderScannedThisSessionRef.current &&
+        latestStateRef.current.settings.driveAutoSyncOnOpen !== false
+      ) {
+        folderScannedThisSessionRef.current = true;
         await syncGoogleDriveFolder(token, driveUser?.email ?? undefined);
       }
     })();
@@ -3060,26 +3114,17 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return () => {
       cancelled = true;
     };
-  }, [
-    driveConnected,
-    driveUser?.email,
-    state.settings.offlineMode,
-    state.settings.driveAutoSyncOnOpen,
-    state.xp,
-    state.pdfAnnotations?.length,
-    state.lessons,
-    state.libraryDocuments,
-    state.flashcards.length,
-    syncGoogleDriveFolder,
-  ]);
+  }, [driveConnected, driveUser?.email, offlineMode, syncGoogleDriveFolder]);
 
   const disconnectDriveAccount = useCallback(async () => {
     await disconnectGoogleDrive();
+    clearDriveCloudCacheIds();
     setDriveUser(null);
     setDriveRememberedEmail(null);
     setIsSessionAuthorized(false);
     setDriveConnected(false);
     silentAutoSyncedRef.current = false;
+    folderScannedThisSessionRef.current = false;
     setDriveAuthError(null);
     setState((prev) => ({
       ...prev,
@@ -4199,13 +4244,43 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         returnAnchorId?: string;
       }
     ) => {
-      // Try matching a real library document by documentId or filename if external reference was imported
-      const matchedDoc = state.libraryDocuments.find(
+      // Try matching a real library document by exact ID/filename OR normalized keywords (Edital, CF/88, RICD, RCCN)
+      const realDocs = state.libraryDocuments.filter(
+        (d) => d.sourceType === 'upload_local' || Boolean(d.driveFileId)
+      );
+      let matchedDoc = realDocs.find(
         (d) =>
           d.id === ref.documentId ||
           (ref.driveFileId && d.driveFileId === ref.driveFileId) ||
           d.fileName.toLowerCase() === ref.fileName.toLowerCase()
       );
+
+      if (!matchedDoc) {
+        const norm = (v: string) =>
+          v
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase();
+        const refHay = norm(`${ref.fileName} ${ref.chapterOrSection ?? ''} ${ref.legalCitation ?? ''}`);
+        const rules: Array<{ reqKeys: string[]; docKeys: string[]; cat?: string }> = [
+          { reqKeys: ['edital', 'cebraspe'], docKeys: ['edital', 'retificacao', 'cebraspe'], cat: 'edital' },
+          { reqKeys: ['constituicao', 'cf/88', 'cf88'], docKeys: ['constituicao', 'cf88', 'cf 88'] },
+          { reqKeys: ['regimento interno', 'ricd', 'resolucao 17'], docKeys: ['regimento interno', 'ricd', 'resolucao 17'] },
+          { reqKeys: ['regimento comum', 'rcn', 'rccn'], docKeys: ['regimento comum', 'rcn', 'rccn'] },
+        ];
+        for (const rule of rules) {
+          if (rule.reqKeys.some((k) => refHay.includes(k))) {
+            matchedDoc = realDocs.find((d) => {
+              const dHay = norm(`${d.title} ${d.fileName} ${d.folderPath ?? ''}`);
+              return (
+                (rule.cat && d.documentCategory === rule.cat) ||
+                rule.docKeys.some((dk) => dHay.includes(dk))
+              );
+            });
+            if (matchedDoc) break;
+          }
+        }
+      }
 
       setPdfViewerRequest({
         documentId: matchedDoc?.id ?? ref.documentId,
@@ -4216,7 +4291,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         chapterOrSection: ref.chapterOrSection,
         legalCitation: ref.legalCitation,
         sourceKind: matchedDoc ? 'pdf_curso' : ref.sourceKind,
-        externalUrl: ref.externalUrl,
+        externalUrl: ref.externalUrl ?? matchedDoc?.driveWebViewLink,
         subjectId: context?.subjectId ?? matchedDoc?.subjectId,
         lessonId: context?.lessonId,
         chapterId: context?.chapterId,
@@ -4421,6 +4496,37 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     () => state.inauguralLesson ?? createInitialInauguralLessonState(),
     [state.inauguralLesson]
   );
+
+  const saveInauguralVisit = useCallback((chapterId: string) => {
+    setState((prev) => {
+      const curr = prev.inauguralLesson ?? createInitialInauguralLessonState();
+      if (curr.lastVisitedChapterId === chapterId) return prev;
+      return {
+        ...prev,
+        inauguralLesson: {
+          ...curr,
+          lastVisitedChapterId: chapterId,
+        },
+      };
+    });
+  }, []);
+
+  const saveInauguralChallengeDraft = useCallback((answers: Record<string, string>) => {
+    setState((prev) => {
+      const curr = prev.inauguralLesson ?? createInitialInauguralLessonState();
+      return {
+        ...prev,
+        inauguralLesson: {
+          ...curr,
+          challengeAnswers: {
+            ...(curr.challengeAnswers ?? {}),
+            ...answers,
+          },
+          lastVisitedChapterId: 'aula00-cap-7',
+        },
+      };
+    });
+  }, []);
 
   const markInauguralChapterDone = useCallback((chapterId: string) => {
     setState((prev) => {
@@ -5235,6 +5341,8 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     togglePdfBookmark,
     updatePdfBookmark,
     inauguralLesson,
+    saveInauguralVisit,
+    saveInauguralChallengeDraft,
     markInauguralChapterDone,
     recordInauguralFlashcardReview,
     submitInauguralChallenge,

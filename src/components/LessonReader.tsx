@@ -28,7 +28,13 @@ import {
   InteractiveMindMap,
   PedagogicalCalloutCard,
   RichParagraph,
+  WorkedCebraspeExampleCard,
 } from './PedagogicalBlocks';
+import {
+  getComparativeTableForChapter,
+  getWorkedExampleForChapter,
+  type WorkedCebraspeExample,
+} from '../data/lessonPedagogyEnrichment';
 import { SourceReferenceBar } from './SourceReferenceBar';
 
 const STAGES: Array<{ id: LessonStageId; number: string; label: string }> = [
@@ -560,112 +566,198 @@ export const LessonReader: React.FC<{
               </div>
 
               {/* Chapters */}
-              {lesson.chapters.map((chapter) => {
-                const chapterDone =
-                  progress?.completedChapterIds.includes(chapter.id) ?? false;
-                return (
-                  <article
-                    key={chapter.id}
-                    className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] p-6 sm:p-8 space-y-5"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[#E5E7F0] dark:border-[#2C3044]">
-                      <div>
-                        <p className="text-xs font-medium text-[#7B58AD] dark:text-[#C5AEED]">
-                          {chapter.number} · {chapter.estimatedMinutes} min · Clique em termos sublinhados para glossário
-                        </p>
-                        <h3 className="text-lg font-semibold mt-1">{chapter.title}</h3>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          speakChapterText(`${chapter.title}. ${chapter.paragraphs.join(' ')}`)
-                        }
-                        className="text-xs font-medium text-[#697386] dark:text-[#A1A8BD] hover:text-[#9674C4] inline-flex items-center gap-1"
-                      >
-                        <Volume2 className="w-3.5 h-3.5" />
-                        <span>Ouvir capítulo</span>
-                      </button>
-                    </div>
+              {(() => {
+                const shownTableTitles = new Set<string>();
+                const shownExampleIds = new Set<string>();
+                return lesson.chapters.map((chapter, chapterIdx) => {
+                  const chapterDone =
+                    progress?.completedChapterIds.includes(chapter.id) ?? false;
 
-                    {/* Prose Paragraphs with Strategic Bold + Glossary Tooltips + Traceable Source References */}
-                    <div className="space-y-4 max-w-[68ch]">
-                      {chapter.paragraphs.map((p, idx) => {
-                        const anchorId = `exp-${lesson.id}-${chapter.id}-p-${idx}`;
-                        const isPulsed = returnHighlightAnchorId === anchorId;
-                        const pRefs: SourceReference[] | undefined =
-                          chapter.paragraphReferences?.[idx] ??
-                          (idx === chapter.paragraphs.length - 1
-                            ? chapter.sourceReferences
-                            : undefined);
-                        return (
-                          <div
-                            key={idx}
-                            id={anchorId}
-                            className={`rounded-xl transition-all ${
-                              isPulsed
-                                ? 'bg-[#E9DFF8]/45 dark:bg-[#2D2340]/70 p-2 -mx-2 ring-2 ring-[#9674C4]'
-                                : ''
-                            }`}
-                          >
-                            <RichParagraph text={p} glossary={lesson.glossary} />
-                            <SourceReferenceBar
-                              references={pRefs}
-                              context={{
+                  // Resolve comparative table: use chapter's native table or attach curated subject table (deduped across chapters)
+                  const fallbackTable = chapter.comparativeTable
+                    ? null
+                    : getComparativeTableForChapter(
+                        lesson.subjectId,
+                        chapterIdx,
+                        chapter.title
+                      );
+                  const activeTable = chapter.comparativeTable
+                    ? chapter.comparativeTable
+                    : fallbackTable && !shownTableTitles.has(fallbackTable.title)
+                    ? fallbackTable
+                    : null;
+                  const activeTrap =
+                    !chapter.comparativeTable && fallbackTable && activeTable
+                      ? fallbackTable.cebraspeTrap
+                      : undefined;
+                  if (activeTable) {
+                    shownTableTitles.add(activeTable.title);
+                  }
+
+                  // Resolve worked Cebraspe exam example inline for EVERY chapter
+                  const curatedExample = getWorkedExampleForChapter(
+                    lesson.subjectId,
+                    chapterIdx,
+                    chapter.title
+                  );
+                  let inlineWorkedExample: WorkedCebraspeExample | null = null;
+                  const fallbackQuestionId = lesson.questionIds[chapterIdx];
+                  const fallbackQuestion = fallbackQuestionId
+                    ? state.questions.find((item) => item.id === fallbackQuestionId)
+                    : undefined;
+                  if (curatedExample && !shownExampleIds.has(curatedExample.id)) {
+                    inlineWorkedExample = curatedExample;
+                    shownExampleIds.add(curatedExample.id);
+                  } else if (fallbackQuestion) {
+                    const q = fallbackQuestion;
+                    inlineWorkedExample = {
+                      id: `lesson-q-worked-${q.id}`,
+                      subjectId: lesson.subjectId,
+                      topicLabel: q.topic || chapter.title,
+                      statement: q.statement,
+                      answer: q.correctAnswer,
+                      stepByStep: [
+                        `1. Leitura atenta do comando: verifique termos absolutos, prazos, exceções e a competência descrita no item.`,
+                        `2. Análise fundamentada: ${q.explanation}`,
+                        `3. Veredito Cebraspe: portanto, o gabarito é ${q.correctAnswer}.`,
+                      ],
+                      trapAlert:
+                        'No padrão Cebraspe, uma única exceção omitida ou palavra restritiva trocada invalida o item inteiro.',
+                      legalBasis: q.legalBasis || chapter.legalReferences?.[0] || lesson.title,
+                    };
+                  } else if (curatedExample) {
+                    inlineWorkedExample = curatedExample;
+                  }
+
+                  return (
+                    <article
+                      key={chapter.id}
+                      className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] p-6 sm:p-8 space-y-5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[#E5E7F0] dark:border-[#2C3044]">
+                        <div>
+                          <p className="text-xs font-medium text-[#7B58AD] dark:text-[#C5AEED]">
+                            {chapter.number} · {chapter.estimatedMinutes} min · Clique em termos sublinhados para glossário
+                          </p>
+                          <h3 className="text-lg font-semibold mt-1">{chapter.title}</h3>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            speakChapterText(`${chapter.title}. ${chapter.paragraphs.join(' ')}`)
+                          }
+                          className="text-xs font-medium text-[#697386] dark:text-[#A1A8BD] hover:text-[#9674C4] inline-flex items-center gap-1"
+                        >
+                          <Volume2 className="w-3.5 h-3.5" />
+                          <span>Ouvir capítulo</span>
+                        </button>
+                      </div>
+
+                      {/* Prose Paragraphs with Strategic Bold + Glossary Tooltips + Traceable Source References */}
+                      <div className="space-y-4 max-w-[68ch]">
+                        {chapter.paragraphs.map((p, idx) => {
+                          const anchorId = `exp-${lesson.id}-${chapter.id}-p-${idx}`;
+                          const isPulsed = returnHighlightAnchorId === anchorId;
+                          const pRefs: SourceReference[] | undefined =
+                            chapter.paragraphReferences?.[idx] ??
+                            (idx === chapter.paragraphs.length - 1
+                              ? chapter.sourceReferences
+                              : undefined);
+                          return (
+                            <div
+                              key={idx}
+                              id={anchorId}
+                              className={`rounded-xl transition-all ${
+                                isPulsed
+                                  ? 'bg-[#E9DFF8]/45 dark:bg-[#2D2340]/70 p-2 -mx-2 ring-2 ring-[#9674C4]'
+                                  : ''
+                              }`}
+                            >
+                              <RichParagraph text={p} glossary={lesson.glossary} />
+                              <SourceReferenceBar
+                                references={pRefs}
+                                context={{
+                                  subjectId: lesson.subjectId,
+                                  lessonId: lesson.id,
+                                  chapterId: chapter.id,
+                                  chapterLabel: `${chapter.number} · ${chapter.title}`,
+                                  returnAnchorId: anchorId,
+                                }}
+                                compact
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Interactive Diagram if present */}
+                      {chapter.includeInteractiveDiagram && (
+                        <InteractiveLegislativeDiagram
+                          references={chapter.diagramReferences ?? chapter.sourceReferences}
+                          sourceContext={{
+                            subjectId: lesson.subjectId,
+                            lessonId: lesson.id,
+                            chapterId: chapter.id,
+                            chapterLabel: `${chapter.number} · ${chapter.title}`,
+                            returnAnchorId: `exp-${lesson.id}-${chapter.id}-diagram`,
+                          }}
+                          highlighted={
+                            returnHighlightAnchorId === `exp-${lesson.id}-${chapter.id}-diagram`
+                          }
+                        />
+                      )}
+
+                      {/* Comparative Table ("Para Não Confundir") */}
+                      {activeTable && (
+                        <ComparativeTableView
+                          table={activeTable}
+                          cebraspeTrap={activeTrap}
+                          sourceContext={{
+                            subjectId: lesson.subjectId,
+                            lessonId: lesson.id,
+                            chapterId: chapter.id,
+                            chapterLabel: `${chapter.number} · ${chapter.title}`,
+                            returnAnchorId: `exp-${lesson.id}-${chapter.id}-table`,
+                          }}
+                          highlighted={
+                            returnHighlightAnchorId === `exp-${lesson.id}-${chapter.id}-table`
+                          }
+                        />
+                      )}
+
+                      {/* Pedagogical Blocks */}
+                      <div className="grid grid-cols-1 gap-3.5 pt-1">
+                        {chapter.pedagogicalBlocks.map((block) => {
+                          const anchorId = `exp-${lesson.id}-${chapter.id}-pb-${block.id}`;
+                          return (
+                            <PedagogicalCalloutCard
+                              key={block.id}
+                              block={block}
+                              sourceContext={{
                                 subjectId: lesson.subjectId,
                                 lessonId: lesson.id,
                                 chapterId: chapter.id,
                                 chapterLabel: `${chapter.number} · ${chapter.title}`,
                                 returnAnchorId: anchorId,
                               }}
-                              compact
+                              highlighted={returnHighlightAnchorId === anchorId}
                             />
-                          </div>
-                        );
-                      })}
-                    </div>
+                          );
+                        })}
+                      </div>
 
-                    {/* Interactive Diagram if present */}
-                    {chapter.includeInteractiveDiagram && (
-                      <InteractiveLegislativeDiagram
-                        references={chapter.diagramReferences ?? chapter.sourceReferences}
-                        sourceContext={{
-                          subjectId: lesson.subjectId,
-                          lessonId: lesson.id,
-                          chapterId: chapter.id,
-                          chapterLabel: `${chapter.number} · ${chapter.title}`,
-                          returnAnchorId: `exp-${lesson.id}-${chapter.id}-diagram`,
-                        }}
-                        highlighted={
-                          returnHighlightAnchorId === `exp-${lesson.id}-${chapter.id}-diagram`
-                        }
-                      />
-                    )}
+                      {/* Inline Worked Cebraspe Exam Example */}
+                      {inlineWorkedExample && (
+                        <WorkedCebraspeExampleCard example={inlineWorkedExample} />
+                      )}
 
-                    {/* Comparative Table if present */}
-                    {chapter.comparativeTable && (
-                      <ComparativeTableView
-                        table={chapter.comparativeTable}
-                        sourceContext={{
-                          subjectId: lesson.subjectId,
-                          lessonId: lesson.id,
-                          chapterId: chapter.id,
-                          chapterLabel: `${chapter.number} · ${chapter.title}`,
-                          returnAnchorId: `exp-${lesson.id}-${chapter.id}-table`,
-                        }}
-                        highlighted={
-                          returnHighlightAnchorId === `exp-${lesson.id}-${chapter.id}-table`
-                        }
-                      />
-                    )}
-
-                    {/* Pedagogical Blocks */}
-                    <div className="grid grid-cols-1 gap-3.5 pt-1">
-                      {chapter.pedagogicalBlocks.map((block) => {
-                        const anchorId = `exp-${lesson.id}-${chapter.id}-pb-${block.id}`;
+                      {/* Expandable Examples */}
+                      {chapter.expandableExamples?.map((ex) => {
+                        const anchorId = `exp-${lesson.id}-${chapter.id}-ex-${ex.id}`;
                         return (
-                          <PedagogicalCalloutCard
-                            key={block.id}
-                            block={block}
+                          <ExpandableExampleCard
+                            key={ex.id}
+                            example={ex}
                             sourceContext={{
                               subjectId: lesson.subjectId,
                               lessonId: lesson.id,
@@ -677,26 +769,6 @@ export const LessonReader: React.FC<{
                           />
                         );
                       })}
-                    </div>
-
-                    {/* Expandable Examples */}
-                    {chapter.expandableExamples?.map((ex) => {
-                      const anchorId = `exp-${lesson.id}-${chapter.id}-ex-${ex.id}`;
-                      return (
-                        <ExpandableExampleCard
-                          key={ex.id}
-                          example={ex}
-                          sourceContext={{
-                            subjectId: lesson.subjectId,
-                            lessonId: lesson.id,
-                            chapterId: chapter.id,
-                            chapterLabel: `${chapter.number} · ${chapter.title}`,
-                            returnAnchorId: anchorId,
-                          }}
-                          highlighted={returnHighlightAnchorId === anchorId}
-                        />
-                      );
-                    })}
 
                     {/* Legal References */}
                     {chapter.legalReferences && chapter.legalReferences.length > 0 && (
@@ -744,9 +816,10 @@ export const LessonReader: React.FC<{
                         <span>{chapterDone ? 'Capítulo concluído' : 'Marcar capítulo como concluído'}</span>
                       </button>
                     </div>
-                  </article>
-                );
-              })}
+                    </article>
+                  );
+                });
+              })()}
 
               {/* Mind Map */}
               {lesson.mindMap && (

@@ -1,6 +1,7 @@
 import React from 'react';
 import { CommitmentPinModal } from './components/CommitmentPinModal';
 import { FloatingAgendaWidget } from './components/FloatingAgendaWidget';
+import { FloatingDailyLessonsDrawer } from './components/FloatingDailyLessonsDrawer';
 import { FluctuateTutor } from './components/FluctuateTutor';
 import { LayoutShell } from './components/LayoutShell';
 import { PdfSourceViewer } from './components/PdfSourceViewer';
@@ -71,6 +72,7 @@ export default function App() {
       <PdfSourceViewer />
       <CommitmentPinModal />
       <FloatingAgendaWidget />
+      <FloatingDailyLessonsDrawer />
       <PomegranateBonsaiPomodoro variant="floating" />
       <PomodoroOverlay />
       <FluctuateTutor />

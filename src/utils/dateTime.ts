@@ -430,16 +430,25 @@ export function buildAdaptiveSchedule(
         budget - discursivaMins - flashcardsMins - correctionMins - questionsMins
       );
 
+      const isDec18Flex = dateKey === '2026-12-18';
+      const isDec19Combined = dateKey === '2026-12-19';
+
       blocks.push(
         {
           type: 'teoria',
-          label: 'Teoria Estruturada e Recuperação Ativa',
+          label: isDec19Combined
+            ? 'Teoria Estruturada e Recuperação Ativa (Dias 18 e 19 combinados)'
+            : isDec18Flex
+            ? 'Teoria Estruturada e Recuperação Ativa (Dia 18 aberto · sem penalidade)'
+            : 'Teoria Estruturada e Recuperação Ativa',
           minutes: theoryMins,
           subjectIds: picked.map((s) => s.id),
         },
         {
           type: isWeekendMock ? 'simulado' : 'questoes',
-          label: isWeekendMock
+          label: isDec19Combined
+            ? 'Questões Cebraspe / Simulado combinado (Dias 18 e 19)'
+            : isWeekendMock
             ? 'Questões Cebraspe / Simulado de Fim de Semana'
             : 'Bateria de Questões Cebraspe (Certo/Errado)',
           minutes: questionsMins,
@@ -466,13 +475,19 @@ export function buildAdaptiveSchedule(
       );
     }
 
+    const phaseLabel = isMockPhase
+      ? 'Reta Final — Simulados, Correções e Revisão'
+      : dateKey === '2026-12-18'
+      ? 'Dia 18 aberto (sem penalidade) · Meta somada com 19/12'
+      : dateKey === '2026-12-19'
+      ? 'Mutirão 18 + 19 dez · Meta combinada dos dois dias (sem penalidade)'
+      : isWeekendMock
+      ? 'Ciclo Intensivo · Teoria, Simulado e Discursiva'
+      : 'Ciclo Intensivo — Teoria, Questões e Discursiva';
+
     return {
       dateKey,
-      phaseLabel: isMockPhase
-        ? 'Reta Final — Simulados, Correções e Revisão'
-        : isWeekendMock
-        ? 'Ciclo Intensivo · Teoria, Simulado e Discursiva'
-        : 'Ciclo Intensivo — Teoria, Questões e Discursiva',
+      phaseLabel,
       totalBudgetMinutes: budget,
       subjects: picked,
       blocks,

@@ -28,7 +28,11 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { useStudy } from '../context/StudyContext';
-import type { AnnotationColor, PdfHighlightRect } from '../types/study';
+import {
+  findOfficialNormativeDocument,
+  type OfficialNormativeDocument,
+} from '../data/officialNormativeTexts';
+import type { AnnotationColor, LibraryDocument, PdfHighlightRect } from '../types/study';
 import { fetchDrivePdfArrayBufferDirect } from '../utils/driveDirectClient';
 import { getDriveAccessToken, trySilentDriveTokenRefresh } from '../utils/googleDriveAuth';
 import { getPdfArrayBuffer, savePdfArrayBuffer } from '../utils/storage';
@@ -118,6 +122,12 @@ export const PdfSourceViewer: React.FC = () => {
   } = useStudy();
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [viewerMode, setViewerMode] = useState<
+    'pdfjs' | 'native_blob' | 'drive_preview' | 'official_text'
+  >('pdfjs');
+  const [driveFallbackNotice, setDriveFallbackNotice] = useState<string | null>(null);
+  const [officialFilter, setOfficialFilter] = useState<string>('');
   const [totalPages, setTotalPages] = useState<number>(0);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageInput, setPageInput] = useState<string>('1');
@@ -163,12 +173,77 @@ export const PdfSourceViewer: React.FC = () => {
 
   const matchedLibraryDoc = useMemo(() => {
     if (!req) return undefined;
-    return state.libraryDocuments.find(
-      (d) =>
-        d.id === req.documentId ||
-        (req.driveFileId && d.driveFileId === req.driveFileId)
+    const realDocs = state.libraryDocuments.filter(
+      (d) => d.sourceType === 'upload_local' || Boolean(d.driveFileId)
     );
+    const exact =
+      realDocs.find(
+        (d) =>
+          d.id === req.documentId ||
+          (req.driveFileId && d.driveFileId === req.driveFileId) ||
+          d.fileName.toLowerCase() === req.fileName.toLowerCase()
+      ) ??
+      state.libraryDocuments.find(
+        (d) =>
+          d.id === req.documentId ||
+          (req.driveFileId && d.driveFileId === req.driveFileId)
+      );
+    if (exact && (exact.sourceType === 'upload_local' || exact.driveFileId)) {
+      return exact;
+    }
+
+    // Fuzzy-match external/reference titles (Edital, Constituição, RICD, RCCN) against user's real Drive/local PDFs
+    const norm = (v: string) =>
+      v
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+    const reqHay = norm(`${req.fileName} ${req.chapterOrSection ?? ''} ${req.legalCitation ?? ''}`);
+
+    const fuzzyRules: Array<{ reqKeys: string[]; docKeys: string[]; cat?: LibraryDocument['documentCategory'] }> = [
+      { reqKeys: ['edital', 'cebraspe'], docKeys: ['edital', 'retificacao', 'cebraspe'], cat: 'edital' },
+      { reqKeys: ['constituicao', 'cf/88', 'cf88'], docKeys: ['constituicao', 'cf88', 'cf 88', 'cf_88'] },
+      { reqKeys: ['regimento interno', 'ricd', 'resolucao 17'], docKeys: ['regimento interno', 'ricd', 'resolucao 17'] },
+      { reqKeys: ['regimento comum', 'rcn', 'rccn'], docKeys: ['regimento comum', 'rcn', 'rccn'] },
+    ];
+
+    for (const rule of fuzzyRules) {
+      if (rule.reqKeys.some((k) => reqHay.includes(k))) {
+        const hit = realDocs.find((d) => {
+          const dHay = norm(`${d.title} ${d.fileName} ${d.folderPath ?? ''}`);
+          return (
+            (rule.cat && d.documentCategory === rule.cat) ||
+            rule.docKeys.some((dk) => dHay.includes(dk))
+          );
+        });
+        if (hit) return hit;
+      }
+    }
+
+    return exact;
   }, [req, state.libraryDocuments]);
+
+  const officialNormativeDoc: OfficialNormativeDocument | null = useMemo(() => {
+    if (!req) return null;
+    return findOfficialNormativeDocument({
+      documentId: req.documentId,
+      fileName: req.fileName,
+      chapterOrSection: req.chapterOrSection,
+      legalCitation: req.legalCitation,
+      externalUrl: req.externalUrl,
+    });
+  }, [req]);
+
+  const subjectFallbackDocs = useMemo(() => {
+    if (!req?.subjectId) return [];
+    return state.libraryDocuments
+      .filter(
+        (d) =>
+          d.subjectId === req.subjectId &&
+          (d.sourceType === 'upload_local' || Boolean(d.driveFileId))
+      )
+      .slice(0, 6);
+  }, [req?.subjectId, state.libraryDocuments]);
 
   const effectiveDriveFileId = req?.driveFileId ?? matchedLibraryDoc?.driveFileId;
   const effectiveDocId = matchedLibraryDoc?.id ?? req?.documentId ?? '';
@@ -191,80 +266,137 @@ export const PdfSourceViewer: React.FC = () => {
     );
   }, [pdfBookmarks, effectiveDocId, req, currentPage]);
 
-  // Load PDF binary strictly from IndexedDB cache or real Google Drive proxy (never fabricate pages)
+  // Load PDF binary from IndexedDB cache or Google Drive, with graceful fallbacks:
+  // 1) PDF.js (interactive highlighting) -> 2) Native browser PDF Blob iframe -> 3) Google Drive preview iframe -> 4) Built-in Official Normative Text
   useEffect(() => {
     if (!req) {
       setPdfDoc(null);
       setLoadError(null);
+      setDriveFallbackNotice(null);
+      setBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
       return;
     }
 
     let cancelled = false;
     let loadedProxy: pdfjsLib.PDFDocumentProxy | null = null;
+    let createdBlobUrl: string | null = null;
 
     const loadBinary = async () => {
       setLoading(true);
       setLoadError(null);
+      setDriveFallbackNotice(null);
+      setOfficialFilter('');
       setPendingSelection(null);
       setSearchMatches([]);
+      setPdfDoc(null);
+      setTotalPages(0);
 
       try {
-        // 1. Check local IndexedDB first (populated ONLY when user explicitly downloaded the subject offline or uploaded a local PDF)
+        // 1. Check local IndexedDB first (populated when uploaded locally or downloaded offline)
         let buffer = await getPdfArrayBuffer(effectiveDocId);
         if (!buffer && req.documentId !== effectiveDocId) {
           buffer = await getPdfArrayBuffer(req.documentId);
         }
 
-        // 2. If not downloaded offline, stream directly from Google Drive into RAM (no PC disk cache bloat!)
+        // 2. Stream directly from Google Drive API v3 into browser RAM if driveFileId is available
+        let driveFetchFailureReason: string | null = null;
         if (!buffer && effectiveDriveFileId) {
           if (state.settings.offlineMode) {
-            throw new Error(
-              'O aplicativo está em Modo offline e este PDF ainda não foi baixado no pacote offline desta disciplina. Desative o Modo offline no cabeçalho para abrir via Google Drive ou baixe a disciplina para estudo offline.'
-            );
+            driveFetchFailureReason =
+              'O aplicativo está em Modo offline e este PDF ainda não foi baixado no pacote offline desta disciplina.';
+          } else {
+            let token = getDriveAccessToken();
+            if (!token) {
+              token = await trySilentDriveTokenRefresh();
+            }
+            if (!token) {
+              // Fall back cleanly to embedded Drive preview without prompting for Drive re-authorization
+              driveFetchFailureReason = null;
+            } else {
+              try {
+                buffer = await fetchDrivePdfArrayBufferDirect(
+                  token,
+                  effectiveDriveFileId,
+                  matchedLibraryDoc?.mimeType ?? 'application/pdf'
+                );
+              } catch {
+                driveFetchFailureReason = null;
+              }
+            }
           }
+        }
 
-          let token = getDriveAccessToken();
-          if (!token) {
-            token = await trySilentDriveTokenRefresh();
-          }
-          if (!token) {
-            throw new Error(
-              'Este PDF está no seu Google Drive. Clique em "Sincronizar Drive" no cabeçalho para visualizar diretamente da nuvem (sem ocupar espaço no seu computador).'
-            );
-          }
-
-          // Stream directly from Google Drive API v3 into browser RAM (no backend server, no PC disk bloat)
-          buffer = await fetchDrivePdfArrayBufferDirect(
-            token,
-            effectiveDriveFileId,
-            matchedLibraryDoc?.mimeType ?? 'application/pdf'
+        // 3. If we got a real PDF binary, create a native Blob URL AND load into PDF.js
+        if (buffer) {
+          createdBlobUrl = URL.createObjectURL(
+            new Blob([buffer], { type: 'application/pdf' })
           );
-        }
-
-        if (!buffer) {
-          if (req.sourceKind === 'fonte_oficial_externa') {
-            throw new Error(
-              'Esta é uma referência normativa oficial externa ainda sem arquivo PDF vinculado na sua Biblioteca. Você pode consultar o texto oficial ou anexar o PDF correspondente agora.'
-            );
+          if (!cancelled) {
+            setBlobUrl((prev) => {
+              if (prev) URL.revokeObjectURL(prev);
+              return createdBlobUrl;
+            });
           }
-          throw new Error(
-            'Arquivo PDF não encontrado no cache local nem vinculado ao Google Drive. Importe o PDF original na Biblioteca ou carregue-o abaixo para visualizar esta página.'
-          );
+
+          try {
+            const loadingTask = pdfjsLib.getDocument({
+              data: new Uint8Array(buffer.slice(0)),
+            });
+            loadedProxy = await loadingTask.promise;
+
+            if (cancelled) {
+              void (loadedProxy as unknown as { destroy?: () => Promise<void> }).destroy?.();
+              return;
+            }
+
+            const safePage = Math.max(1, Math.min(loadedProxy.numPages, req.pageNumber || 1));
+            setPdfDoc(loadedProxy);
+            setTotalPages(loadedProxy.numPages);
+            setCurrentPage(safePage);
+            setPageInput(String(safePage));
+            setViewerMode('pdfjs');
+            return;
+          } catch (pdfJsErr) {
+            console.warn('PDF.js fallback para visualizador nativo do navegador:', pdfJsErr);
+            if (!cancelled) {
+              setPdfDoc(null);
+              setCurrentPage(req.pageNumber || 1);
+              setPageInput(String(req.pageNumber || 1));
+              setViewerMode('native_blob');
+              return;
+            }
+          }
         }
 
-        const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer.slice(0)) });
-        loadedProxy = await loadingTask.promise;
-
-        if (cancelled) {
-          void (loadedProxy as unknown as { destroy?: () => Promise<void> }).destroy?.();
-          return;
+        // 4. Fallback: If it's a Google Drive file and online, show embedded Google Drive Preview right away!
+        if (effectiveDriveFileId && !state.settings.offlineMode) {
+          if (!cancelled) {
+            setPdfDoc(null);
+            setDriveFallbackNotice(driveFetchFailureReason);
+            setViewerMode('drive_preview');
+            return;
+          }
         }
 
-        const safePage = Math.max(1, Math.min(loadedProxy.numPages, req.pageNumber || 1));
-        setPdfDoc(loadedProxy);
-        setTotalPages(loadedProxy.numPages);
-        setCurrentPage(safePage);
-        setPageInput(String(safePage));
+        // 5. Fallback: Built-in Official Normative Texts Reader (Constituição, RICD, Edital, Câmara/SECOM, RCCN)
+        if (officialNormativeDoc) {
+          if (!cancelled) {
+            setPdfDoc(null);
+            setViewerMode('official_text');
+            return;
+          }
+        }
+
+        // 6. Otherwise show helpful recovery panel
+        if (driveFetchFailureReason) {
+          throw new Error(driveFetchFailureReason);
+        }
+        throw new Error(
+          'Este arquivo ainda não está salvo localmente nem sincronizado com o Google Drive. Conecte o Google Drive no topo ou carregue o PDF abaixo para abri-lo imediatamente.'
+        );
       } catch (err) {
         if (!cancelled) {
           setPdfDoc(null);
@@ -287,6 +419,9 @@ export const PdfSourceViewer: React.FC = () => {
       if (loadedProxy) {
         void (loadedProxy as unknown as { destroy?: () => Promise<void> }).destroy?.();
       }
+      if (createdBlobUrl) {
+        URL.revokeObjectURL(createdBlobUrl);
+      }
     };
   }, [
     req?.documentId,
@@ -296,6 +431,8 @@ export const PdfSourceViewer: React.FC = () => {
     effectiveDocId,
     effectiveDriveFileId,
     matchedLibraryDoc?.mimeType,
+    officialNormativeDoc,
+    state.settings.offlineMode,
     reloadNonce,
     driveConnected,
   ]);
@@ -309,9 +446,9 @@ export const PdfSourceViewer: React.FC = () => {
     }
   }, [req?.pageNumber, req?.highlightAnnotationId, pdfDoc]);
 
-  // Render active page canvas + aligned selectable text layer
+  // Render active page canvas + aligned selectable text layer (re-runs whenever loading finishes or mode switches back to pdfjs!)
   useEffect(() => {
-    if (!pdfDoc || !canvasRef.current) return;
+    if (loading || viewerMode !== 'pdfjs' || !pdfDoc || !canvasRef.current) return;
 
     let cancelled = false;
 
@@ -390,7 +527,10 @@ export const PdfSourceViewer: React.FC = () => {
         setTextSpans(spans);
       } catch (err) {
         if ((err as { name?: string })?.name !== 'RenderingCancelledException') {
-          console.warn('Erro ao renderizar página do PDF:', err);
+          console.warn('Erro ao renderizar página do PDF, alternando para visualizador nativo:', err);
+          if (!cancelled && blobUrl) {
+            setViewerMode('native_blob');
+          }
         }
       } finally {
         if (!cancelled) setRenderingPage(false);
@@ -402,7 +542,7 @@ export const PdfSourceViewer: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [pdfDoc, currentPage, zoom, fitToWidth, isFullscreen]);
+  }, [pdfDoc, currentPage, zoom, fitToWidth, isFullscreen, loading, viewerMode, blobUrl]);
 
   const goToPage = useCallback(
     (target: number) => {
@@ -584,13 +724,20 @@ export const PdfSourceViewer: React.FC = () => {
       ? `https://drive.google.com/file/d/${encodeURIComponent(effectiveDriveFileId)}/view`
       : undefined);
 
+  const drivePreviewEmbedUrl = effectiveDriveFileId
+    ? `https://drive.google.com/file/d/${encodeURIComponent(effectiveDriveFileId)}/preview`
+    : undefined;
+
+  const externalOpenUrl =
+    req.externalUrl || officialNormativeDoc?.officialUrl || driveOpenUrl;
+
   return (
     <aside
       aria-label="Leitor integrado do PDF original"
-      className={`fixed z-40 bg-white dark:bg-[#161824] border-[#E5E7F0] dark:border-[#2C3044] flex flex-col shadow-xl transition-all duration-200 ${
+      className={`fixed z-[70] bg-white dark:bg-[#161824] border-[#E5E7F0] dark:border-[#2C3044] flex flex-col shadow-xl transition-all duration-200 ${
         isFullscreen
           ? 'inset-0 border-0'
-          : 'inset-0 lg:inset-y-0 lg:left-auto lg:right-0 lg:w-[540px] xl:w-[620px] lg:border-l'
+          : 'inset-0 lg:inset-y-0 lg:left-auto lg:right-0 lg:w-[560px] xl:w-[660px] lg:border-l'
       }`}
     >
       {/* Top Document Header */}
@@ -623,12 +770,12 @@ export const PdfSourceViewer: React.FC = () => {
             </button>
           )}
 
-          {driveOpenUrl && (
+          {externalOpenUrl && (
             <a
-              href={driveOpenUrl}
+              href={externalOpenUrl}
               target="_blank"
               rel="noreferrer"
-              title="Abrir original no Google Drive"
+              title={driveOpenUrl ? 'Abrir original no Google Drive' : 'Abrir fonte oficial externa'}
               className="w-8 h-8 rounded-lg border border-[#E5E7F0] dark:border-[#2C3044] flex items-center justify-center text-[#697386] dark:text-[#A1A8BD] hover:text-[#252638] dark:hover:text-white"
             >
               <ExternalLink className="w-3.5 h-3.5" />
@@ -803,6 +950,27 @@ export const PdfSourceViewer: React.FC = () => {
             <StickyNote className="w-3.5 h-3.5" />
             <span className="font-mono tabular-nums">{pageAnnotations.length}</span>
           </button>
+
+          {/* Instant Fallback Toggle: PDF.js (Grifar) vs Native Browser / Drive Viewer */}
+          {(pdfDoc || blobUrl || drivePreviewEmbedUrl) && (
+            <button
+              type="button"
+              onClick={() => {
+                if (viewerMode === 'pdfjs') {
+                  if (blobUrl) setViewerMode('native_blob');
+                  else if (drivePreviewEmbedUrl) setViewerMode('drive_preview');
+                } else if (pdfDoc) {
+                  setViewerMode('pdfjs');
+                } else {
+                  setReloadNonce((n) => n + 1);
+                }
+              }}
+              title="Alternar entre leitor com marca-texto (PDF.js) e visualizador nativo/Drive"
+              className="px-2 py-1 rounded-lg border border-[#E5E7F0] dark:border-[#2C3044] text-[11px] font-medium text-[#5E3F91] dark:text-[#D5C0FA] hover:border-[#9674C4] whitespace-nowrap"
+            >
+              {viewerMode === 'pdfjs' ? 'Modo Nativo' : 'Modo Grifar'}
+            </button>
+          )}
         </div>
       </div>
 
@@ -1037,6 +1205,15 @@ export const PdfSourceViewer: React.FC = () => {
         </div>
       )}
 
+      {/* Hidden local PDF attachment input (always mounted so any mode can attach a local PDF) */}
+      <input
+        ref={localFileInputRef}
+        type="file"
+        accept="application/pdf"
+        onChange={handleAttachLocalPdf}
+        className="hidden"
+      />
+
       {/* Main Scrollable PDF Viewport */}
       <div
         ref={containerRef}
@@ -1046,14 +1223,180 @@ export const PdfSourceViewer: React.FC = () => {
           <div className="my-auto flex flex-col items-center gap-3 text-center py-12">
             <Loader2 className="w-7 h-7 animate-spin text-[#9674C4]" />
             <p className="text-sm font-medium text-[#252638] dark:text-[#F1F2F8]">
-              Carregando PDF original (página {req.pageNumber})...
+              Carregando material original (página {req.pageNumber})...
             </p>
             <p className="text-xs text-[#697386] dark:text-[#A1A8BD] max-w-xs">
-              Verificando cache local offline e camada de texto selecionável.
+              Verificando cache local, Google Drive e camada de texto selecionável.
             </p>
           </div>
         )}
 
+        {/* MODE A: NATIVE BROWSER BLOB PDF VIEWER (Zero-fail fallback for local/Drive binary PDFs) */}
+        {!loading && !loadError && viewerMode === 'native_blob' && blobUrl && (
+          <div className="w-full h-full min-h-[72vh] flex flex-col gap-2">
+            <div className="rounded-xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-[#4A5268] dark:text-[#C8CEE0]">
+                Visualizador nativo de PDF ativo (página {currentPage}).
+              </span>
+              {pdfDoc && (
+                <button
+                  type="button"
+                  onClick={() => setViewerMode('pdfjs')}
+                  className="text-xs font-semibold text-[#7B58AD] dark:text-[#C5AEED] hover:underline"
+                >
+                  Voltar ao modo marca-texto
+                </button>
+              )}
+            </div>
+            <iframe
+              title={req.fileName}
+              src={`${blobUrl}#page=${currentPage}`}
+              className="w-full flex-1 min-h-[68vh] rounded-xl border border-[#E5E7F0] dark:border-[#2C3044] bg-white"
+            />
+          </div>
+        )}
+
+        {/* MODE B: EMBEDDED GOOGLE DRIVE PREVIEW (Immediate visual access even without active OAuth token!) */}
+        {!loading && !loadError && viewerMode === 'drive_preview' && drivePreviewEmbedUrl && (
+          <div className="w-full h-full min-h-[72vh] flex flex-col gap-2.5">
+            <div className="rounded-xl bg-white dark:bg-[#1A1C28] border border-[#D3BFEF] dark:border-[#49376B] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <p className="text-[#4A5268] dark:text-[#C8CEE0] flex-1 min-w-[200px]">
+                {driveFallbackNotice ||
+                  'Exibindo PDF diretamente do seu Google Drive.'}
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {!driveConnected && (
+                  <button
+                    type="button"
+                    onClick={() => void connectDriveAccount()}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#9674C4] text-white text-[11px] font-medium inline-flex items-center gap-1"
+                  >
+                    <Cloud className="w-3.5 h-3.5" />
+                    <span>Sincronizar Drive (grifar)</span>
+                  </button>
+                )}
+                {driveOpenUrl && (
+                  <a
+                    href={driveOpenUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-2.5 py-1.5 rounded-lg border border-[#E5E7F0] dark:border-[#2C3044] text-[11px] font-medium text-[#5E3F91] dark:text-[#D5C0FA] inline-flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Abrir no Drive</span>
+                  </a>
+                )}
+              </div>
+            </div>
+            <iframe
+              title={req.fileName}
+              src={drivePreviewEmbedUrl}
+              allow="autoplay"
+              className="w-full flex-1 min-h-[70vh] rounded-xl border border-[#E5E7F0] dark:border-[#2C3044] bg-white"
+            />
+          </div>
+        )}
+
+        {/* MODE C: BUILT-IN OFFICIAL NORMATIVE TEXT READER (Constituição, RICD, Edital Cebraspe, Câmara/SECOM, RCCN) */}
+        {!loading && !loadError && viewerMode === 'official_text' && officialNormativeDoc && (
+          <div className="w-full max-w-2xl space-y-4 pb-8">
+            <div className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#D3BFEF] dark:border-[#49376B] p-5 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0 flex-1">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#6C4A9E] dark:text-[#D5C0FA]">
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Leitor Integrado de Fonte Oficial (100% offline)</span>
+                  </span>
+                  <h3 className="text-base sm:text-lg font-semibold text-[#252638] dark:text-[#F1F2F8]">
+                    {officialNormativeDoc.title}
+                  </h3>
+                  <p className="text-xs text-[#697386] dark:text-[#A1A8BD]">
+                    {officialNormativeDoc.subtitle}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <a
+                  href={req.externalUrl || officialNormativeDoc.officialUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-3.5 py-2 rounded-xl bg-[#9674C4] hover:bg-[#815EB2] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>{officialNormativeDoc.officialSiteLabel}</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => localFileInputRef.current?.click()}
+                  className="px-3.5 py-2 rounded-xl border border-[#E5E7F0] dark:border-[#2C3044] bg-[#F8F9FC] dark:bg-[#12131C] text-xs font-medium inline-flex items-center gap-1.5 hover:border-[#9674C4]"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Vincular meu PDF local</span>
+                </button>
+              </div>
+
+              {/* Quick filter inside official text */}
+              <div className="relative pt-1">
+                <Search className="w-3.5 h-3.5 text-[#697386] absolute left-3 top-1/2 -translate-y-1/2 mt-0.5 pointer-events-none" />
+                <input
+                  type="search"
+                  value={officialFilter}
+                  onChange={(e) => setOfficialFilter(e.target.value)}
+                  placeholder="Filtrar artigos, incisos ou palavras-chave neste documento..."
+                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-[#E5E7F0] dark:border-[#2C3044] bg-[#F8F9FC] dark:bg-[#12131C] text-xs text-[#252638] dark:text-[#F1F2F8] focus:outline-none focus:border-[#9674C4]"
+                />
+              </div>
+            </div>
+
+            {officialNormativeDoc.sections
+              .filter((sec) => {
+                const q = officialFilter.trim().toLowerCase();
+                if (!q) return true;
+                return `${sec.heading} ${sec.citationTag ?? ''} ${sec.paragraphs.join(' ')}`
+                  .toLowerCase()
+                  .includes(q);
+              })
+              .map((sec) => {
+                const citationLower = (req.legalCitation ?? '').toLowerCase();
+                const isCitedSection =
+                  citationLower.length > 3 &&
+                  (`${sec.heading} ${sec.citationTag ?? ''}`
+                    .toLowerCase()
+                    .includes(citationLower.slice(0, 12)) ||
+                    sec.paragraphs.some((p) => p.toLowerCase().includes(citationLower.slice(0, 12))));
+
+                return (
+                  <article
+                    key={sec.id}
+                    className={`rounded-2xl border p-5 space-y-3 ${
+                      isCitedSection
+                        ? 'bg-[#F6F1FC] dark:bg-[#241C35] border-[#BFA3E8] dark:border-[#5D4488]'
+                        : 'bg-white dark:bg-[#1A1C28] border-[#E5E7F0] dark:border-[#2C3044]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#ECEEF5] dark:border-[#25283B]">
+                      <h4 className="text-sm font-semibold text-[#252638] dark:text-[#F1F2F8]">
+                        {sec.heading}
+                      </h4>
+                      {sec.citationTag && (
+                        <span className="font-mono text-[11px] px-2 py-0.5 rounded-lg bg-[#E9DFF8] dark:bg-[#2D2340] text-[#5E3F91] dark:text-[#D5C0FA]">
+                          {sec.citationTag}
+                        </span>
+                      )}
+                    </div>
+                    <div className="space-y-2.5 text-xs sm:text-[13.5px] leading-relaxed text-[#31384B] dark:text-[#D4D9E8] select-text">
+                      {sec.paragraphs.map((para, pIdx) => (
+                        <p key={pIdx}>{para}</p>
+                      ))}
+                    </div>
+                  </article>
+                );
+              })}
+          </div>
+        )}
+
+        {/* ERROR / RECOVERY PANEL (with quick-open list of real PDFs from this subject!) */}
         {!loading && loadError && (
           <div className="my-auto max-w-md w-full rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] p-6 space-y-4 text-left">
             <div className="flex items-start gap-3">
@@ -1062,7 +1405,7 @@ export const PdfSourceViewer: React.FC = () => {
               </div>
               <div className="space-y-1">
                 <h3 className="text-sm font-semibold text-[#252638] dark:text-[#F1F2F8]">
-                  PDF original indisponível no momento
+                  PDF original aguardando vínculo
                 </h3>
                 <p className="text-xs leading-relaxed text-[#4A5268] dark:text-[#C8CEE0]">
                   {loadError}
@@ -1098,14 +1441,14 @@ export const PdfSourceViewer: React.FC = () => {
                 Tentar novamente
               </button>
 
-              {effectiveDriveFileId && !driveConnected && (
+              {!driveConnected && (
                 <button
                   type="button"
-                  onClick={() => connectDriveAccount()}
+                  onClick={() => void connectDriveAccount()}
                   className="px-3.5 py-2 rounded-xl border border-[#C9B3EC] dark:border-[#49376B] bg-[#E9DFF8]/50 dark:bg-[#2D2340] text-[#4C3575] dark:text-[#D5C3F5] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
                 >
                   <Cloud className="w-3.5 h-3.5" />
-                  Conectar Google Drive
+                  Sincronizar Google Drive
                 </button>
               )}
 
@@ -1118,30 +1461,52 @@ export const PdfSourceViewer: React.FC = () => {
                 Carregar PDF local
               </button>
 
-              {req.externalUrl && (
+              {externalOpenUrl && (
                 <a
-                  href={req.externalUrl}
+                  href={externalOpenUrl}
                   target="_blank"
                   rel="noreferrer"
                   className="px-3.5 py-2 rounded-xl border border-[#E5E7F0] dark:border-[#2C3044] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap text-[#7B58AD] dark:text-[#C5AEED] hover:underline"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
-                  Consultar fonte oficial externa
+                  Abrir link externo
                 </a>
               )}
             </div>
 
-            <input
-              ref={localFileInputRef}
-              type="file"
-              accept="application/pdf"
-              onChange={handleAttachLocalPdf}
-              className="hidden"
-            />
+            {subjectFallbackDocs.length > 0 && (
+              <div className="pt-3 border-t border-[#E5E7F0] dark:border-[#2C3044] space-y-2">
+                <p className="text-[11px] font-semibold text-[#697386] dark:text-[#A1A8BD]">
+                  PDFs já disponíveis nesta disciplina:
+                </p>
+                <div className="space-y-1.5">
+                  {subjectFallbackDocs.map((doc) => (
+                    <a
+                      key={doc.id}
+                      href={
+                        doc.driveWebViewLink ||
+                        (doc.driveFileId
+                          ? `https://drive.google.com/file/d/${encodeURIComponent(doc.driveFileId)}/view`
+                          : '#')
+                      }
+                      target="_blank"
+                      rel="noreferrer"
+                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#F8F9FC] dark:bg-[#12131C] border border-[#E5E7F0] dark:border-[#2C3044] hover:border-[#9674C4] text-xs"
+                    >
+                      <span className="truncate font-medium text-[#252638] dark:text-[#F1F2F8]">
+                        {doc.fileName}
+                      </span>
+                      <ExternalLink className="w-3.5 h-3.5 text-[#7B58AD] shrink-0" />
+                    </a>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {!loading && !loadError && pdfDoc && (
+        {/* MODE D: INTERACTIVE PDF.JS CANVAS + HIGHLIGHTER */}
+        {!loading && !loadError && viewerMode === 'pdfjs' && pdfDoc && (
           <div className="space-y-2.5 flex flex-col items-center">
             <p className="text-[11px] text-[#697386] dark:text-[#A1A8BD] text-center">
               Selecione qualquer trecho no PDF abaixo para destacar em 5 cores, sublinhar, criar flashcard ou perguntar ao Fluctuate.

@@ -1728,20 +1728,96 @@ ${formattedSource}`,
     }
   });
 
+  const DISCURSIVA_CEBRASPE_SCHEMA = {
+    type: 'object',
+    properties: {
+      notaFinal: { type: 'number' },
+      notaMaxima: { type: 'number' },
+      aprovadoNoMinimo: { type: 'boolean' },
+      notaConteudoNC: { type: 'number' },
+      notaApresentacao: { type: 'number' },
+      notaApresentacaoMaxima: { type: 'number' },
+      errosGramaticaisNE: { type: 'integer' },
+      linhasEstimadasTL: { type: 'integer' },
+      descontoGramatical: { type: 'number' },
+      resumoNota: { type: 'string' },
+      criteriosAvaliados: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            nome: { type: 'string' },
+            nota: { type: 'number' },
+            notaMaxima: { type: 'number' },
+            justificativa: { type: 'string' },
+          },
+          required: ['nome', 'nota', 'notaMaxima', 'justificativa'],
+        },
+      },
+      pontosFortes: { type: 'array', items: { type: 'string' } },
+      oQueFaltou: { type: 'array', items: { type: 'string' } },
+      errosPortugues: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            trecho: { type: 'string' },
+            problema: { type: 'string' },
+            correcao: { type: 'string' },
+          },
+          required: ['trecho', 'problema', 'correcao'],
+        },
+      },
+      dicasPorParte: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            parte: { type: 'string' },
+            dica: { type: 'string' },
+          },
+          required: ['parte', 'dica'],
+        },
+      },
+      exemploReescrita: { type: 'string' },
+    },
+    required: [
+      'notaFinal',
+      'notaMaxima',
+      'aprovadoNoMinimo',
+      'notaConteudoNC',
+      'notaApresentacao',
+      'notaApresentacaoMaxima',
+      'errosGramaticaisNE',
+      'linhasEstimadasTL',
+      'descontoGramatical',
+      'resumoNota',
+      'criteriosAvaliados',
+      'pontosFortes',
+      'oQueFaltou',
+      'errosPortugues',
+      'dicasPorParte',
+      'exemploReescrita',
+    ],
+  };
+
   app.post('/api/ai/discursiva', async (req, res) => {
     syncServerDailyUsage();
-    const { promptTitle, command, essayText, criteria, aiEnabledByUser } = req.body ?? {};
+    const {
+      promptTitle,
+      situation,
+      command,
+      essayText,
+      espelhoTopics,
+      category,
+      maxLines,
+      maxScore,
+    } = req.body ?? {};
 
-    if (aiEnabledByUser !== true) {
-      res.status(403).json({
-        error: 'A correção assistida por IA está desativada nas Configurações.',
-      });
-      return;
-    }
-
-    if (typeof essayText !== 'string' || essayText.trim().length < 80 || essayText.length > 10000) {
+    if (typeof essayText !== 'string' || essayText.trim().length < 60 || essayText.length > 15000) {
       res.status(400).json({
-        error: 'Texto muito curto ou acima do limite permitido para revisão.',
+        error:
+          'Escreva pelo menos 60 caracteres (máximo 15.000) antes de enviar para correção do Gemini.',
       });
       return;
     }
@@ -1757,53 +1833,82 @@ ${formattedSource}`,
     if (!ai) {
       res.status(503).json({
         error:
-          'A chave GEMINI_API_KEY não está configurada no servidor (Settings > Secrets). Você pode continuar usando a autoavaliação pelos critérios provisórios.',
+          'A chave GEMINI_API_KEY não está configurada no servidor (Settings > Secrets). Configure a chave para habilitar a correção automática do Gemini.',
       });
       return;
     }
 
-    const criteriaSummary = Array.isArray(criteria)
-      ? criteria
-          .map(
-            (c: { label?: string; maxScore?: number; isOfficialVerified?: boolean }) =>
-              `- ${c.label ?? 'Critério'} (máx. ${c.maxScore ?? 10} pts · ${
-                c.isOfficialVerified ? 'Critério oficial verificado' : 'Critério provisório de prática'
-              })`
-          )
-          .join('\n')
-      : 'Critérios provisórios de clareza, atendimento ao tema e precisão técnica.';
+    const effectiveMaxScore = Number(maxScore) === 15 ? 15 : 30;
+    const effectiveMaxLines = Number(maxLines) === 20 ? 20 : 50;
+    const presentationMax = effectiveMaxScore === 15 ? 0.7 : 1.5;
+    const genreName =
+      category === 'questao_discursiva'
+        ? 'Questão Discursiva (até 20 linhas · máx. 15,00 pontos)'
+        : 'Peça de Natureza Técnica (até 50 linhas · máx. 30,00 pontos)';
+
+    // Estimate handwritten exam lines (~78 chars per line + explicit paragraph breaks)
+    const estimatedLines = Math.max(
+      1,
+      Math.min(
+        effectiveMaxLines + 10,
+        essayText
+          .trim()
+          .split(/\n+/)
+          .reduce((acc: number, para: string) => acc + Math.max(1, Math.ceil(para.trim().length / 78)), 0)
+      )
+    );
+
+    const espelhoList = Array.isArray(espelhoTopics) && espelhoTopics.length > 0
+      ? espelhoTopics.map((t: string, i: number) => `${i + 1}. ${t}`).join('\n')
+      : 'Atendimento integral ao comando, fundamentação normativa precisa, clareza estrutural e aplicação institucional à Câmara dos Deputados.';
 
     try {
       const interaction = await ai.interactions.create({
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-helium',
         store: false,
         system_instruction:
-          'Você é um tutor de redação técnica e jornalística para o concurso da Câmara dos Deputados (Cebraspe). Avalie o texto de forma construtiva, rigorosa e objetiva em Português do Brasil, destacando: (1) Pontos fortes, (2) Atendimento ao comando, (3) Clareza, coesão e precisão conceitual e (4) Sugestões concretas de reescrita. Nunca afirme que sua nota representa a pontuação oficial do Cebraspe e nunca invente artigos de lei.',
-        input: `Tema: ${String(promptTitle || '')}\nComando: ${String(command || '')}\n\nCritérios informados:\n${criteriaSummary}\n\nTexto do estudante:\n${essayText.trim()}`,
-        generation_config: {
-          thinking_level: 'medium',
+          'Você é um examinador oficial rigoroso e didático da banca Cebraspe para o concurso da Câmara dos Deputados — Analista Legislativo (Comunicação Social / Jornalismo). Avalie a redação do candidato seguindo FIELMENTE o espelho e a fórmula do Cebraspe: NPD = NC - k * (NE / TL), onde k = 2 para questão de 15 pontos (apresentação máx. 0,70 pt; conteúdo máx. 14,30 pts) e k = 4 para peça técnica de 30 pontos (apresentação máx. 1,50 pt; conteúdo máx. 28,50 pts). Se o texto ainda contiver marcadores não preenchidos como "[PREENCHER:...]" ou "{{...}}", penalize severamente o conteúdo e aponte isso em oQueFaltou. Explique com clareza cirúrgica POR QUE o candidato tirou essa nota, O QUE FALTOU em relação ao espelho, cada erro de português/microestrutura encontrado com a correção exata, DICAS PRÁTICAS para escrever melhor cada parte (Introdução/Abertura, Desenvolvimento/Quesitos, Conclusão/Encaminhamento) e entregue um parágrafo modelo reescrito em padrão nota máxima Cebraspe. Responda sempre em Português do Brasil.',
+        input: `FORMATO DA PROVA: ${genreName}
+NOTA MÁXIMA: ${effectiveMaxScore.toFixed(2)} pontos (mínimo proporcional de aprovação: ${(effectiveMaxScore * 0.5).toFixed(2)} pontos)
+LIMITE DE LINHAS: até ${effectiveMaxLines} linhas (linhas manuscritas estimadas do texto enviado: ${estimatedLines})
+APRESENTAÇÃO E ESTRUTURA MÁXIMA: ${presentationMax.toFixed(2)} pontos
+
+TEMA: ${String(promptTitle || 'Prova Discursiva Câmara dos Deputados')}
+SITUAÇÃO-PROBLEMA: ${String(situation || 'Não informada')}
+COMANDO DA QUESTÃO: ${String(command || 'Atender aos quesitos técnicos do enunciado.')}
+
+ESPELHO DE CORREÇÃO ESPERADO:
+${espelhoList}
+
+TEXTO DO CANDIDATO PARA CORREÇÃO:
+${essayText.trim()}`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: DISCURSIVA_CEBRASPE_SCHEMA,
         },
       });
 
-      const feedback = interaction.output_text?.trim();
-      if (!feedback) {
-        res.status(502).json({ error: 'Resposta vazia do modelo.' });
+      const rawJson = interaction.output_text?.trim();
+      if (!rawJson) {
+        res.status(502).json({ error: 'Resposta vazia do Gemini durante a correção.' });
         return;
       }
 
+      const evaluation = JSON.parse(rawJson);
       serverAiRequestsToday += 1;
-      serverAiEstimatedTokensToday += Math.ceil((essayText.length + feedback.length) / 4);
+      serverAiEstimatedTokensToday += Math.ceil((essayText.length + rawJson.length) / 4);
 
       res.json({
-        feedback,
-        disclaimer:
-          'Revisão individualizada assistida por IA com base em critérios provisórios de prática — não substitui avaliação oficial da banca Cebraspe.',
+        evaluation,
+        estimatedLines,
+        modelUsed: 'gemini-helium',
       });
     } catch (err) {
       console.error('Erro em /api/ai/discursiva:', err);
       res.status(502).json({
         error:
-          'Falha ao consultar o servidor de correção assistida. Verifique Settings > Secrets.',
+          'Falha ao consultar o Gemini para corrigir a discursiva. Tente novamente em instantes ou verifique GEMINI_API_KEY no servidor.',
       });
     }
   });

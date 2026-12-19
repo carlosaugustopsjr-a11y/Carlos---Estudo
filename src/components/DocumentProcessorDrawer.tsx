@@ -287,24 +287,16 @@ export const DocumentProcessorDrawer: React.FC<DocumentProcessorDrawerProps> = (
               )}
             </div>
 
-            {needsDriveReconnect && !extracted && (
-              <div className="rounded-xl bg-[#F5E8BB]/60 dark:bg-[#332B19] border border-[#E4D191] dark:border-[#574828] p-3.5 text-xs flex flex-wrap items-center justify-between gap-3">
-                <span>Reconecte o Google Drive para baixar e extrair o texto deste documento.</span>
-                <button
-                  type="button"
-                  onClick={() => connectDriveAccount()}
-                  className="px-3 py-1.5 rounded-lg bg-[#9674C4] text-white font-medium"
-                >
-                  Conectar Google Drive
-                </button>
-              </div>
-            )}
-
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
-                disabled={extracting || needsDriveReconnect}
-                onClick={handleExtract}
+                disabled={extracting}
+                onClick={async () => {
+                  if (needsDriveReconnect) {
+                    await connectDriveAccount();
+                  }
+                  await handleExtract();
+                }}
                 className="px-4 py-2.5 rounded-xl bg-[#9674C4] hover:bg-[#815EB2] text-white text-xs font-medium inline-flex items-center gap-2 disabled:opacity-40"
               >
                 {extracting ? (
