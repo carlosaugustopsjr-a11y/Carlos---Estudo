@@ -2,11 +2,14 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  Bold,
   CheckCircle2,
   Circle,
+  Compass,
   Eye,
   EyeOff,
   FileText,
+  Highlighter,
   Repeat,
   RotateCcw,
   Square,
@@ -15,10 +18,12 @@ import {
 } from 'lucide-react';
 import { useStudy } from '../context/StudyContext';
 import type {
+  AnnotationColor,
   CebraspeAnswer,
   ExamAnswerRecord,
   Lesson,
   LessonStageId,
+  PdfAnnotation,
   SourceReference,
 } from '../types/study';
 import {
@@ -35,6 +40,15 @@ import {
   getWorkedExampleForChapter,
   type WorkedCebraspeExample,
 } from '../data/lessonPedagogyEnrichment';
+import {
+  cleanRawPdfText,
+  structureChapterParagraphs,
+} from '../utils/lessonTextFormatter';
+import {
+  LessonAnnotationEditPopover,
+  LessonSelectionToolbar,
+  type PendingTextSelection,
+} from './LessonHighlightToolbar';
 import { SourceReferenceBar } from './SourceReferenceBar';
 
 const STAGES: Array<{ id: LessonStageId; number: string; label: string }> = [
@@ -68,12 +82,25 @@ export const LessonReader: React.FC<{
     openPdfDocument,
     returnHighlightAnchorId,
     pdfAnnotations,
+    addPdfAnnotation,
+    updatePdfAnnotation,
+    deletePdfAnnotation,
+    askFluctuateFromSelection,
   } = useStudy();
 
   const progress = state.lessonProgress[lesson.id];
   const checklist = getLessonUnlockChecklist(lesson);
   const subject = state.subjects.find((s) => s.id === lesson.subjectId);
   const [showQuickNotes, setShowQuickNotes] = useState(false);
+  const [smartBoldingEnabled, setSmartBoldingEnabled] = useState(true);
+
+  // Mouse-selection inline highlight toolbar + click-to-edit annotation popover
+  const theoryContainerRef = useRef<HTMLDivElement | null>(null);
+  const [pendingSelection, setPendingSelection] = useState<PendingTextSelection | null>(null);
+  const [editingAnnotation, setEditingAnnotation] = useState<{
+    annotation: PdfAnnotation;
+    rect: DOMRect;
+  } | null>(null);
 
   const lessonNotes = pdfAnnotations.filter(
     (a) =>
@@ -81,6 +108,127 @@ export const LessonReader: React.FC<{
       (lesson.sourceDocumentId && a.documentId === lesson.sourceDocumentId) ||
       a.subjectId === lesson.subjectId
   );
+
+  // Detect mouse/touch text selections inside the Theory reading area
+  useEffect(() => {
+    if (activeLessonStage !== 'teoria') {
+      setPendingSelection(null);
+      setEditingAnnotation(null);
+      return;
+    }
+
+    const captureSelection = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+
+      const text = sel.toString().replace(/\s+/g, ' ').trim();
+      if (text.length < 3 || text.length > 900) return;
+
+      const container = theoryContainerRef.current;
+      if (!container) return;
+
+      const range = sel.getRangeAt(0);
+      const commonNode = range.commonAncestorContainer;
+      if (!container.contains(commonNode)) return;
+
+      const anchorEl =
+        commonNode.nodeType === Node.ELEMENT_NODE
+          ? (commonNode as HTMLElement)
+          : commonNode.parentElement;
+      if (!anchorEl) return;
+
+      // Ignore selections inside buttons/inputs or highlight UI
+      if (anchorEl.closest('button, input, textarea, [data-lesson-highlight-ui="true"]')) {
+        return;
+      }
+
+      const chapterEl = anchorEl.closest<HTMLElement>('[data-lesson-chapter-id]');
+      if (!chapterEl) return;
+
+      const rect = range.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return;
+
+      const chapterId = chapterEl.dataset.lessonChapterId ?? '';
+      const chapterLabel = chapterEl.dataset.lessonChapterLabel ?? lesson.title;
+      const pageNumAttr = Number(chapterEl.dataset.lessonPageNumber ?? '1');
+
+      setEditingAnnotation(null);
+      setPendingSelection({
+        quoteText: text,
+        chapterId,
+        chapterLabel,
+        pageNumber: Number.isFinite(pageNumAttr) && pageNumAttr > 0 ? pageNumAttr : 1,
+        x: rect.left + rect.width / 2,
+        y: rect.top,
+      });
+    };
+
+    const handleMouseUp = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-lesson-highlight-ui="true"]')) return;
+      window.setTimeout(captureSelection, 10);
+    };
+
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-lesson-highlight-ui="true"]')) return;
+      setPendingSelection(null);
+      setEditingAnnotation(null);
+    };
+
+    const handleTouchEnd = () => {
+      window.setTimeout(captureSelection, 60);
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPendingSelection(null);
+        setEditingAnnotation(null);
+      }
+    };
+
+    document.addEventListener('mouseup', handleMouseUp);
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('touchend', handleTouchEnd);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mouseup', handleMouseUp);
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('touchend', handleTouchEnd);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [activeLessonStage, lesson.title]);
+
+  const handleSaveLessonHighlight = (params: {
+    color: AnnotationColor;
+    style: 'highlight' | 'underline';
+    noteText: string;
+  }) => {
+    if (!pendingSelection) return;
+    const matchedDoc = lesson.sourceDocumentId
+      ? state.libraryDocuments.find((d) => d.id === lesson.sourceDocumentId)
+      : undefined;
+
+    addPdfAnnotation({
+      documentId: lesson.sourceDocumentId ?? `lesson-doc-${lesson.id}`,
+      driveFileId: matchedDoc?.driveFileId,
+      fileName: lesson.sourceFileName ?? matchedDoc?.fileName ?? lesson.title,
+      subjectId: lesson.subjectId,
+      lessonId: lesson.id,
+      chapterId: pendingSelection.chapterId,
+      chapterLabel: pendingSelection.chapterLabel,
+      pageNumber: pendingSelection.pageNumber,
+      quoteText: pendingSelection.quoteText,
+      noteText: params.noteText,
+      color: params.color,
+      style: params.style,
+      rects: [],
+      tags: ['Marcação na aula'],
+    });
+
+    window.getSelection()?.removeAllRanges();
+    setPendingSelection(null);
+  };
 
   // Text-to-Speech State (Stage 2)
   const [ttsPlaying, setTtsPlaying] = useState(false);
@@ -500,17 +648,29 @@ export const LessonReader: React.FC<{
 
           {/* STAGE 2: TEORIA COMPLETA */}
           {activeLessonStage === 'teoria' && (
-            <div className="space-y-6">
-              {/* Audio Text-to-Speech Toolbar */}
+            <div ref={theoryContainerRef} className="space-y-6">
+              {/* Reading Comfort & Highlighter Bar */}
               <div className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2 text-xs font-medium">
-                  <Volume2 className="w-4 h-4 text-[#9674C4]" />
-                  <span>Leitura em voz alta (pt-BR)</span>
-                  <span className="text-[#697386] dark:text-[#A1A8BD]">
-                    · Dica: selecione qualquer texto para abrir no Fluctuate
-                  </span>
+                <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+                  <Highlighter className="w-4 h-4 text-[#9674C4] shrink-0" />
+                  <span>Selecione qualquer trecho com o mouse para grifar com cores ou anotar</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSmartBoldingEnabled((v) => !v)}
+                    aria-pressed={smartBoldingEnabled}
+                    title="Destaca automaticamente artigos, prazos, quóruns e palavras-chave em negrito para facilitar o foco"
+                    className={`px-3 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                      smartBoldingEnabled
+                        ? 'bg-[#E9DFF8] dark:bg-[#2D2340] border-[#C9B3EC] dark:border-[#49376B] text-[#4C3575] dark:text-[#D5C3F5]'
+                        : 'border-[#E5E7F0] dark:border-[#2C3044] text-[#697386] dark:text-[#A1A8BD]'
+                    }`}
+                  >
+                    <Bold className="w-3.5 h-3.5" />
+                    <span>Negrito guiado</span>
+                  </button>
+
                   {ttsPlaying ? (
                     <button
                       type="button"
@@ -530,9 +690,10 @@ export const LessonReader: React.FC<{
                             .join(' ')
                         )
                       }
-                      className="px-3 py-1.5 rounded-lg bg-[#E9DFF8] dark:bg-[#2D2340] text-xs font-medium"
+                      className="px-3 py-1.5 rounded-lg bg-[#F3F4F9] dark:bg-[#222536] hover:bg-[#E9DFF8]/60 dark:hover:bg-[#2D2340] text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
                     >
-                      Ouvir aula completa
+                      <Volume2 className="w-3.5 h-3.5 text-[#7B58AD] dark:text-[#C5AEED]" />
+                      <span>Ouvir aula</span>
                     </button>
                   )}
 
@@ -569,9 +730,24 @@ export const LessonReader: React.FC<{
               {(() => {
                 const shownTableTitles = new Set<string>();
                 const shownExampleIds = new Set<string>();
+                const matchedSourceDoc = lesson.sourceDocumentId
+                  ? state.libraryDocuments.find((d) => d.id === lesson.sourceDocumentId)
+                  : undefined;
+
                 return lesson.chapters.map((chapter, chapterIdx) => {
                   const chapterDone =
                     progress?.completedChapterIds.includes(chapter.id) ?? false;
+                  const structuredBlocks = structureChapterParagraphs(chapter.paragraphs);
+                  const chapterPageNum =
+                    chapter.sourceReferences?.[0]?.pdfPageNumber ?? 1;
+                  const chapterAnnotations = lessonNotes.filter(
+                    (a) => !a.chapterId || a.chapterId === chapter.id || a.lessonId === lesson.id
+                  );
+
+                  const cleanKeyHighlights = (chapter.strategicHighlights ?? [])
+                    .map((h) => cleanRawPdfText(h).replace(/\s+/g, ' ').trim())
+                    .filter((h) => h.length >= 18 && !/^Estudo integral das p[áa]ginas/i.test(h))
+                    .slice(0, 3);
 
                   // Resolve comparative table: use chapter's native table or attach curated subject table (deduped across chapters)
                   const fallbackTable = chapter.comparativeTable
@@ -632,19 +808,28 @@ export const LessonReader: React.FC<{
                   return (
                     <article
                       key={chapter.id}
-                      className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] p-6 sm:p-8 space-y-5"
+                      data-lesson-chapter-id={chapter.id}
+                      data-lesson-chapter-label={`${chapter.number} · ${chapter.title}`}
+                      data-lesson-page-number={String(chapterPageNum)}
+                      className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] p-6 sm:p-8 space-y-6"
                     >
                       <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[#E5E7F0] dark:border-[#2C3044]">
                         <div>
                           <p className="text-xs font-medium text-[#7B58AD] dark:text-[#C5AEED]">
-                            {chapter.number} · {chapter.estimatedMinutes} min · Clique em termos sublinhados para glossário
+                            Capítulo {chapter.number} · ~{chapter.estimatedMinutes} min · Selecione texto para grifar
                           </p>
-                          <h3 className="text-lg font-semibold mt-1">{chapter.title}</h3>
+                          <h3 className="text-lg sm:text-xl font-semibold mt-1 leading-snug">
+                            {cleanRawPdfText(chapter.title)}
+                          </h3>
                         </div>
                         <button
                           type="button"
                           onClick={() =>
-                            speakChapterText(`${chapter.title}. ${chapter.paragraphs.join(' ')}`)
+                            speakChapterText(
+                              `${chapter.title}. ${structuredBlocks
+                                .map((b) => (b.items ? b.items.join('. ') : b.text ?? ''))
+                                .join(' ')}`
+                            )
                           }
                           className="text-xs font-medium text-[#697386] dark:text-[#A1A8BD] hover:text-[#9674C4] inline-flex items-center gap-1"
                         >
@@ -653,19 +838,112 @@ export const LessonReader: React.FC<{
                         </button>
                       </div>
 
-                      {/* Prose Paragraphs with Strategic Bold + Glossary Tooltips + Traceable Source References */}
+                      {/* TDAH-Friendly Quick Orientation Map before reading */}
+                      {cleanKeyHighlights.length > 0 && (
+                        <div className="rounded-2xl bg-[#F8F9FC] dark:bg-[#12131C] border border-[#E5E7F0] dark:border-[#2C3044] p-4 space-y-2">
+                          <p className="text-xs font-semibold text-[#7B58AD] dark:text-[#C5AEED] flex items-center gap-1.5">
+                            <Compass className="w-3.5 h-3.5" />
+                            <span>Foco de leitura · Pontos centrais deste capítulo</span>
+                          </p>
+                          <ul className="space-y-1.5 text-xs sm:text-[13px] leading-relaxed text-[#3A4154] dark:text-[#CFD4E3]">
+                            {cleanKeyHighlights.map((hl, hIdx) => (
+                              <li key={hIdx} className="flex items-start gap-2">
+                                <span className="text-[#9674C4] font-semibold mt-0.5">•</span>
+                                <span>{hl}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {/* Continuous, Organized Reading Blocks with Smart Bolding & Live Colored Highlights */}
                       <div className="space-y-4 max-w-[68ch]">
-                        {chapter.paragraphs.map((p, idx) => {
-                          const anchorId = `exp-${lesson.id}-${chapter.id}-p-${idx}`;
+                        {structuredBlocks.map((block, bIdx) => {
+                          const anchorId = `exp-${lesson.id}-${chapter.id}-p-${block.rawSourceIndex}`;
                           const isPulsed = returnHighlightAnchorId === anchorId;
+                          const isLastBlock = bIdx === structuredBlocks.length - 1;
                           const pRefs: SourceReference[] | undefined =
-                            chapter.paragraphReferences?.[idx] ??
-                            (idx === chapter.paragraphs.length - 1
-                              ? chapter.sourceReferences
-                              : undefined);
+                            chapter.paragraphReferences?.[block.rawSourceIndex] ??
+                            (isLastBlock ? chapter.sourceReferences : undefined);
+
+                          if (block.kind === 'page_marker' && block.pageNumber) {
+                            return (
+                              <div
+                                key={`pg-${bIdx}`}
+                                className="pt-2 flex items-center gap-3 text-[11px] text-[#7D869B] dark:text-[#8E96AD] select-none"
+                              >
+                                <span className="h-px flex-1 bg-[#ECEEF5] dark:bg-[#272B3E]" />
+                                {lesson.sourceDocumentId ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openPdfDocument({
+                                        documentId: lesson.sourceDocumentId!,
+                                        driveFileId: matchedSourceDoc?.driveFileId,
+                                        fileName:
+                                          lesson.sourceFileName ??
+                                          matchedSourceDoc?.fileName ??
+                                          lesson.title,
+                                        pageNumber: block.pageNumber!,
+                                        chapterOrSection: chapter.title,
+                                        subjectId: lesson.subjectId,
+                                        lessonId: lesson.id,
+                                        sourceKind: 'pdf_curso',
+                                      })
+                                    }
+                                    className="font-mono tabular-nums hover:text-[#7B58AD] dark:hover:text-[#C5AEED] transition-colors"
+                                  >
+                                    Página {block.pageNumber} do material original
+                                  </button>
+                                ) : (
+                                  <span className="font-mono tabular-nums">
+                                    Página {block.pageNumber}
+                                  </span>
+                                )}
+                                <span className="h-px flex-1 bg-[#ECEEF5] dark:bg-[#272B3E]" />
+                              </div>
+                            );
+                          }
+
+                          if (block.kind === 'heading' && block.text) {
+                            return (
+                              <h4
+                                key={`hd-${bIdx}`}
+                                className="pt-3 text-base font-semibold text-[#252638] dark:text-[#F1F2F8] tracking-tight leading-snug"
+                              >
+                                {block.text}
+                              </h4>
+                            );
+                          }
+
+                          if (block.kind === 'list' && block.items && block.items.length > 0) {
+                            return (
+                              <ul
+                                key={`ls-${bIdx}`}
+                                className="space-y-2.5 pl-4 border-l border-[#E5E7F0] dark:border-[#2C3044] my-2"
+                              >
+                                {block.items.map((itemText, iIdx) => (
+                                  <li key={iIdx} className="leading-relaxed">
+                                    <RichParagraph
+                                      as="span"
+                                      text={itemText}
+                                      glossary={lesson.glossary}
+                                      smartBolding={smartBoldingEnabled}
+                                      annotations={chapterAnnotations}
+                                      onClickAnnotation={(ann, rect) => {
+                                        setPendingSelection(null);
+                                        setEditingAnnotation({ annotation: ann, rect });
+                                      }}
+                                    />
+                                  </li>
+                                ))}
+                              </ul>
+                            );
+                          }
+
                           return (
                             <div
-                              key={idx}
+                              key={`pr-${bIdx}`}
                               id={anchorId}
                               className={`rounded-xl transition-all ${
                                 isPulsed
@@ -673,7 +951,16 @@ export const LessonReader: React.FC<{
                                   : ''
                               }`}
                             >
-                              <RichParagraph text={p} glossary={lesson.glossary} />
+                              <RichParagraph
+                                text={block.text ?? ''}
+                                glossary={lesson.glossary}
+                                smartBolding={smartBoldingEnabled}
+                                annotations={chapterAnnotations}
+                                onClickAnnotation={(ann, rect) => {
+                                  setPendingSelection(null);
+                                  setEditingAnnotation({ annotation: ann, rect });
+                                }}
+                              />
                               <SourceReferenceBar
                                 references={pRefs}
                                 context={{
@@ -1253,6 +1540,32 @@ export const LessonReader: React.FC<{
           </aside>
         )}
       </div>
+
+      {/* Floating Mouse-Selection Colored Highlighter Toolbar */}
+      <LessonSelectionToolbar
+        selection={pendingSelection}
+        onHighlight={handleSaveLessonHighlight}
+        onAskFluctuate={(quoteText, chapterLabel) =>
+          askFluctuateFromSelection(quoteText, `${lesson.title} · ${chapterLabel}`)
+        }
+        onClose={() => setPendingSelection(null)}
+      />
+
+      {/* Click-to-Edit Colored Highlight Popover */}
+      <LessonAnnotationEditPopover
+        annotation={editingAnnotation?.annotation ?? null}
+        anchorRect={editingAnnotation?.rect ?? null}
+        onUpdate={(id, updates) => {
+          updatePdfAnnotation(id, updates);
+          setEditingAnnotation((prev) =>
+            prev && prev.annotation.id === id
+              ? { ...prev, annotation: { ...prev.annotation, ...updates } }
+              : prev
+          );
+        }}
+        onDelete={(id) => deletePdfAnnotation(id)}
+        onClose={() => setEditingAnnotation(null)}
+      />
     </div>
   );
 };

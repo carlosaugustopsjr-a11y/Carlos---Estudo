@@ -4,6 +4,10 @@ import type {
   LibraryDocument,
   PedagogicalBlock,
 } from '../types/study';
+import {
+  buildContinuousParagraphsFromPages,
+  cleanRawPdfText,
+} from './lessonTextFormatter';
 
 type ExtractedPageText = ExtractedDocumentPayload['pages'][number];
 
@@ -89,28 +93,9 @@ function extractLegalCitations(text: string): string[] {
   return out;
 }
 
-function splitCleanParagraphs(text: string): string[] {
-  const raw = text
-    .replace(/\r/g, '\n')
-    .split(/\n{2,}|(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÂÊÔÃÕÇ0-9])/)
-    .map((p) => p.replace(/\s+/g, ' ').trim())
-    .filter((p) => p.length >= 35);
-
-  const merged: string[] = [];
-  for (const piece of raw) {
-    const prev = merged[merged.length - 1];
-    if (prev && prev.length < 220 && prev.length + piece.length < 620) {
-      merged[merged.length - 1] = `${prev} ${piece}`;
-    } else {
-      merged.push(piece);
-    }
-  }
-  return merged;
-}
-
 function extractSentencesWithKeywords(text: string): string[] {
-  const sentences = text
-    .replace(/\s+/g, ' ')
+  const cleaned = cleanRawPdfText(text).replace(/\s+/g, ' ');
+  const sentences = cleaned
     .split(/(?<=[.!?])\s+/)
     .map((s) => s.trim())
     .filter((s) => s.length >= 55 && s.length <= 340);
@@ -238,24 +223,12 @@ export function buildLessonFromExtractedPdfLocally(params: {
   const allLegalRefs = extractLegalCitations(allText);
 
   const builtChapters = chapterGroups.map((group, idx) => {
-    const paragraphs: string[] = [];
+    const paragraphs = buildContinuousParagraphsFromPages(group.pages);
     const highlights: string[] = [];
-    const groupText = group.pages.map((p) => p.text).join('\n\n');
+    const groupText = group.pages.map((p) => cleanRawPdfText(p.text)).join('\n\n');
     const legalRefs = extractLegalCitations(groupText);
 
     for (const page of group.pages) {
-      const pageParas = splitCleanParagraphs(page.text);
-      if (pageParas.length === 0) {
-        paragraphs.push(
-          `[Página ${page.pageNumber}] Página sem camada de texto selecionável (possível imagem/digitalização). Clique na referência da página para visualizar o PDF original.`
-        );
-      } else {
-        paragraphs.push(`[Página ${page.pageNumber}] ${pageParas[0]}`);
-        for (let k = 1; k < pageParas.length; k++) {
-          paragraphs.push(pageParas[k]);
-        }
-      }
-
       const keySentences = extractSentencesWithKeywords(page.text);
       if (keySentences[0] && highlights.length < 4) {
         highlights.push(`(p. ${page.pageNumber}) ${keySentences[0]}`);

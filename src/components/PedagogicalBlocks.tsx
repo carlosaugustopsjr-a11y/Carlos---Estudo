@@ -10,16 +10,19 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  AnnotationColor,
   CebraspeAnswer,
   ComparativeTable,
   ExpandableExample,
   GlossaryTerm,
   MindMapBranch,
+  PdfAnnotation,
   PedagogicalBlock,
   PedagogicalBlockType,
   SourceReference,
 } from '../types/study';
 import type { WorkedCebraspeExample } from '../data/lessonPedagogyEnrichment';
+import { applySmartDidacticBolding } from '../utils/lessonTextFormatter';
 import { SourceReferenceBar } from './SourceReferenceBar';
 
 export interface BlockSourceContext {
@@ -146,65 +149,210 @@ export const PedagogicalCalloutCard: React.FC<{
   );
 };
 
+const HIGHLIGHT_MARK_CLASSES: Record<AnnotationColor, { bg: string; underline: string }> = {
+  amarelo: {
+    bg: 'bg-[#FBE78B]/85 dark:bg-[#6E5A14]/80 text-[#252638] dark:text-[#FFF8DC]',
+    underline: 'decoration-[#D9A700] dark:decoration-[#F5D359]',
+  },
+  lavanda: {
+    bg: 'bg-[#DFC9FA]/85 dark:bg-[#493275]/80 text-[#252638] dark:text-[#F4ECFF]',
+    underline: 'decoration-[#9674C4] dark:decoration-[#C5AEED]',
+  },
+  azul: {
+    bg: 'bg-[#C3E1FA]/85 dark:bg-[#1E456B]/80 text-[#252638] dark:text-[#E8F4FF]',
+    underline: 'decoration-[#4C8EDB] dark:decoration-[#8CC4FA]',
+  },
+  verde: {
+    bg: 'bg-[#BBEAD2]/85 dark:bg-[#1B523B]/80 text-[#252638] dark:text-[#E4FFF1]',
+    underline: 'decoration-[#2E855E] dark:decoration-[#7AD3A8]',
+  },
+  rosa: {
+    bg: 'bg-[#F8C9D8]/85 dark:bg-[#6B273F]/80 text-[#252638] dark:text-[#FFEAF1]',
+    underline: 'decoration-[#D65C82] dark:decoration-[#F49CB8]',
+  },
+};
+
+function findQuoteRange(plain: string, quote: string): { start: number; end: number } | null {
+  const cleanQuote = quote.replace(/\s+/g, ' ').trim();
+  if (cleanQuote.length < 2) return null;
+
+  const exactIdx = plain.indexOf(cleanQuote);
+  if (exactIdx !== -1) {
+    return { start: exactIdx, end: exactIdx + cleanQuote.length };
+  }
+
+  const lowerIdx = plain.toLowerCase().indexOf(cleanQuote.toLowerCase());
+  if (lowerIdx !== -1) {
+    return { start: lowerIdx, end: lowerIdx + cleanQuote.length };
+  }
+
+  return null;
+}
+
 export const RichParagraph: React.FC<{
   text: string;
   glossary: GlossaryTerm[];
-}> = ({ text, glossary }) => {
+  smartBolding?: boolean;
+  annotations?: PdfAnnotation[];
+  onClickAnnotation?: (annotation: PdfAnnotation, anchorRect: DOMRect) => void;
+  as?: 'p' | 'span';
+}> = ({
+  text,
+  glossary,
+  smartBolding = true,
+  annotations = [],
+  onClickAnnotation,
+  as = 'p',
+}) => {
   const [openTerm, setOpenTerm] = useState<string | null>(null);
 
-  // Split by **bold** highlights first
-  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  const enrichedText = applySmartDidacticBolding(text, smartBolding);
+  const rawParts = enrichedText.split(/(\*\*[^*]+\*\*)/g);
+
+  // Build plain visible text + per-character metadata so highlights can safely span across bold words!
+  let plainText = '';
+  const charBold: boolean[] = [];
+  const charGlossary: Array<GlossaryTerm | null> = [];
+
+  for (const part of rawParts) {
+    if (!part) continue;
+    const isBold = part.startsWith('**') && part.endsWith('**');
+    const clean = isBold ? part.slice(2, -2) : part;
+    const matchedTerm =
+      glossary.find((g) => g.term.toLowerCase() === clean.toLowerCase()) ?? null;
+
+    for (let i = 0; i < clean.length; i++) {
+      plainText += clean[i];
+      charBold.push(isBold);
+      charGlossary.push(matchedTerm);
+    }
+  }
+
+  const charAnnotation: Array<PdfAnnotation | null> = new Array(plainText.length).fill(null);
+  for (const ann of annotations) {
+    if (!ann?.quoteText) continue;
+    const range = findQuoteRange(plainText, ann.quoteText);
+    if (range) {
+      for (let i = range.start; i < range.end && i < plainText.length; i++) {
+        charAnnotation[i] = ann;
+      }
+    }
+  }
+
+  // Coalesce contiguous runs with identical styling/metadata
+  interface Run {
+    text: string;
+    isBold: boolean;
+    glossary: GlossaryTerm | null;
+    annotation: PdfAnnotation | null;
+  }
+  const runs: Run[] = [];
+  for (let i = 0; i < plainText.length; i++) {
+    const prev = runs[runs.length - 1];
+    if (
+      prev &&
+      prev.isBold === charBold[i] &&
+      prev.glossary === charGlossary[i] &&
+      prev.annotation?.id === charAnnotation[i]?.id
+    ) {
+      prev.text += plainText[i];
+    } else {
+      runs.push({
+        text: plainText[i],
+        isBold: charBold[i],
+        glossary: charGlossary[i],
+        annotation: charAnnotation[i],
+      });
+    }
+  }
+
+  const content = runs.map((run, idx) => {
+    let inner: React.ReactNode = run.text;
+
+    if (run.glossary) {
+      const termObj = run.glossary;
+      const isOpen = openTerm === termObj.term;
+      inner = (
+        <span className="relative inline-block">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setOpenTerm(isOpen ? null : termObj.term);
+            }}
+            className="font-semibold underline decoration-dotted decoration-[#9674C4] underline-offset-4 hover:bg-[#E9DFF8]/60 dark:hover:bg-[#2D2340] rounded px-0.5 transition-colors"
+          >
+            {run.text}
+          </button>
+          {isOpen && (
+            <span
+              role="tooltip"
+              className="block sm:inline-block sm:absolute sm:left-0 sm:top-full sm:mt-1.5 z-20 w-full sm:w-72 rounded-xl bg-white dark:bg-[#1A1C28] border border-[#9674C4]/50 shadow-lg p-3 text-left font-sans text-xs leading-relaxed text-[#252638] dark:text-[#F1F2F8] my-1.5 sm:my-0"
+            >
+              <strong className="block text-[#7B58AD] dark:text-[#C5AEED] mb-1">
+                Glossário · {termObj.term}
+              </strong>
+              {termObj.definition}
+            </span>
+          )}
+        </span>
+      );
+    } else if (run.isBold) {
+      inner = (
+        <strong
+          className={
+            run.annotation
+              ? 'font-semibold'
+              : 'font-semibold text-[#1E1F30] dark:text-white bg-[#E9DFF8]/45 dark:bg-[#2D2340]/80 px-1 rounded'
+          }
+        >
+          {run.text}
+        </strong>
+      );
+    }
+
+    if (run.annotation) {
+      const ann = run.annotation;
+      const palette = HIGHLIGHT_MARK_CLASSES[ann.color] ?? HIGHLIGHT_MARK_CLASSES.amarelo;
+      const styleClass =
+        ann.style === 'underline'
+          ? `bg-transparent underline decoration-2 underline-offset-4 ${palette.underline}`
+          : `${palette.bg} px-0.5 rounded-[4px]`;
+
+      return (
+        <mark
+          key={idx}
+          title={
+            ann.noteText
+              ? `Nota: ${ann.noteText} (clique para editar ou remover)`
+              : 'Trecho marcado (clique para mudar cor, anotar ou remover)'
+          }
+          onClick={(e) => {
+            if (window.getSelection()?.toString().trim()) return;
+            e.stopPropagation();
+            onClickAnnotation?.(ann, e.currentTarget.getBoundingClientRect());
+          }}
+          className={`cursor-pointer transition-opacity hover:opacity-90 ${styleClass}`}
+        >
+          {inner}
+        </mark>
+      );
+    }
+
+    return <React.Fragment key={idx}>{inner}</React.Fragment>;
+  });
+
+  if (as === 'span') {
+    return (
+      <span className="font-reading text-[16.5px] leading-[1.78] text-[#252638] dark:text-[#ECEEF6]">
+        {content}
+      </span>
+    );
+  }
 
   return (
-    <p className="font-reading text-[16.5px] leading-[1.78] text-[#252638] dark:text-[#ECEEF6]">
-      {parts.map((part, idx) => {
-        const isBold = part.startsWith('**') && part.endsWith('**');
-        const clean = isBold ? part.slice(2, -2) : part;
-
-        // Check if this segment matches a glossary term
-        const match = glossary.find(
-          (g) => g.term.toLowerCase() === clean.toLowerCase()
-        );
-
-        if (match) {
-          const isOpen = openTerm === match.term;
-          return (
-            <span key={idx} className="relative inline-block">
-              <button
-                type="button"
-                onClick={() => setOpenTerm(isOpen ? null : match.term)}
-                className="font-semibold underline decoration-dotted decoration-[#9674C4] underline-offset-4 hover:bg-[#E9DFF8]/60 dark:hover:bg-[#2D2340] rounded px-0.5 transition-colors"
-              >
-                {clean}
-              </button>
-              {isOpen && (
-                <span
-                  role="tooltip"
-                  className="block sm:inline-block sm:absolute sm:left-0 sm:top-full sm:mt-1.5 z-20 w-full sm:w-72 rounded-xl bg-white dark:bg-[#1A1C28] border border-[#9674C4]/50 shadow-lg p-3 text-left font-sans text-xs leading-relaxed text-[#252638] dark:text-[#F1F2F8] my-1.5 sm:my-0"
-                >
-                  <strong className="block text-[#7B58AD] dark:text-[#C5AEED] mb-1">
-                    Glossário · {match.term}
-                  </strong>
-                  {match.definition}
-                </span>
-              )}
-            </span>
-          );
-        }
-
-        if (isBold) {
-          return (
-            <strong
-              key={idx}
-              className="font-semibold text-[#252638] dark:text-white bg-[#E9DFF8]/45 dark:bg-[#2D2340]/80 px-1 rounded"
-            >
-              {clean}
-            </strong>
-          );
-        }
-
-        return <React.Fragment key={idx}>{clean}</React.Fragment>;
-      })}
+    <p className="font-reading text-[16.5px] leading-[1.82] text-[#252638] dark:text-[#ECEEF6]">
+      {content}
     </p>
   );
 };
