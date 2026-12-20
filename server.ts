@@ -101,6 +101,245 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+// Dedicated module-scope audio client for Gemini 3.8 TTS models (requires v1beta)
+let sharedAudioAi: GoogleGenAI | null = null;
+function getAudioGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  if (!sharedAudioAi) {
+    sharedAudioAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return sharedAudioAi;
+}
+
+const VALID_TTS_VOICES = new Set(['Charon', 'Kore', 'Puck', 'Fenrir', 'Zephyr']);
+
+// Bounded LRU audio cache (keeps WAV base64 responses snappy without excessive RAM)
+const audioResponseCache = new Map<
+  string,
+  { audioBase64: string; mimeType: string; durationSec: number; expiresAt: number }
+>();
+const MAX_AUDIO_CACHE_ITEMS = 45;
+const AUDIO_CACHE_TTL_MS = 1000 * 60 * 60 * 6; // 6 hours
+
+function getAudioCached(key: string) {
+  const entry = audioResponseCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    audioResponseCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function setAudioCached(
+  key: string,
+  val: { audioBase64: string; mimeType: string; durationSec: number }
+) {
+  if (audioResponseCache.size >= MAX_AUDIO_CACHE_ITEMS) {
+    const oldest = audioResponseCache.keys().next().value;
+    if (oldest) audioResponseCache.delete(oldest);
+  }
+  audioResponseCache.set(key, {
+    ...val,
+    expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
+  });
+}
+
+/**
+ * Prepares Brazilian Portuguese study/legal text for natural, authoritative neural TTS.
+ * Expands legal abbreviations and strips markdown syntax so the voice sounds like a real studio mentor.
+ */
+function cleanTextForSpeech(raw: string, preserveAudioTags = false): string {
+  let text = String(raw || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^\s*[-•▪◦]\s+/gm, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+
+  if (!preserveAudioTags) {
+    text = text.replace(/<[^>]+>/g, ' ');
+  }
+
+  // Natural pronunciation for Brazilian legislative & journalism abbreviations
+  const replacements: Array<[RegExp, string | ((match: string) => string)]> = [
+    [/\bCF\/88\b/g, 'Constituição Federal de 88'],
+    [/\bCF\/1988\b/g, 'Constituição Federal de 1988'],
+    [/\bRICD\b/g, 'Regimento Interno da Câmara dos Deputados'],
+    [/\bRCN\b/g, 'Regimento Comum do Congresso Nacional'],
+    [/\bLAI\b/g, 'Lei de Acesso à Informação'],
+    [/\bDOU\b/g, 'Diário Oficial da União'],
+    [/\barts?\.\s*/gi, (m: string) => (m.toLowerCase().startsWith('arts') ? 'artigos ' : 'artigo ')],
+    [/§§\s*/g, 'parágrafos '],
+    [/§\s*/g, 'parágrafo '],
+    [/\binc\.\s*/gi, 'inciso '],
+    [/\bnº\s*/gi, 'número '],
+    [/\bex\.:\s*/gi, 'por exemplo: '],
+    [/\bobs\.:\s*/gi, 'observação: '],
+    [/\bvs\.\s*/gi, 'versus '],
+    [/\s*→\s*/g, ', ou seja, '],
+    [/\s*↔\s*/g, ' em relação a '],
+    [/\s*×\s*/g, ' versus '],
+    [/\s*·\s*/g, '. '],
+    [/\s*—\s*/g, ', '],
+    [/\n{2,}/g, '.\n'],
+    [/\n/g, ' '],
+  ];
+
+  for (const [pattern, replacement] of replacements) {
+    text =
+      typeof replacement === 'function'
+        ? text.replace(pattern, replacement)
+        : text.replace(pattern, replacement);
+  }
+
+  return text
+    .replace(/\.{2,}/g, '.')
+    .replace(/\.\s*\./g, '.')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function splitTextIntoSpeechChunks(text: string, maxChars = 1400): string[] {
+  if (text.length <= maxChars) return [text];
+  const sentences = text.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g) ?? [text];
+  const chunks: string[] = [];
+  let current = '';
+
+  for (const rawSentence of sentences) {
+    const sentence = rawSentence.trim();
+    if (!sentence) continue;
+    if (sentence.length > maxChars) {
+      if (current) {
+        chunks.push(current.trim());
+        current = '';
+      }
+      // Split overly long sentence on commas or spaces
+      let remaining = sentence;
+      while (remaining.length > maxChars) {
+        let cut = remaining.lastIndexOf(', ', maxChars);
+        if (cut < maxChars * 0.4) cut = remaining.lastIndexOf(' ', maxChars);
+        if (cut < 100) cut = maxChars;
+        chunks.push(remaining.slice(0, cut).trim());
+        remaining = remaining.slice(cut).trim();
+      }
+      if (remaining) current = remaining;
+      continue;
+    }
+
+    if ((current + ' ' + sentence).trim().length > maxChars) {
+      if (current) chunks.push(current.trim());
+      current = sentence;
+    } else {
+      current = current ? `${current} ${sentence}` : sentence;
+    }
+  }
+  if (current.trim()) chunks.push(current.trim());
+  return chunks.length > 0 ? chunks : [text.slice(0, maxChars)];
+}
+
+/**
+ * Extracts raw PCM data & format metadata from a RIFF WAV buffer safely.
+ */
+function parseWavBuffer(buf: Buffer): {
+  sampleRate: number;
+  channels: number;
+  bitsPerSample: number;
+  pcm: Buffer;
+} {
+  if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF') {
+    // Fallback assume 24kHz mono 16-bit PCM
+    return { sampleRate: 24000, channels: 1, bitsPerSample: 16, pcm: buf };
+  }
+  let offset = 12;
+  let sampleRate = 24000;
+  let channels = 1;
+  let bitsPerSample = 16;
+  let pcm = buf.subarray(44);
+
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.toString('ascii', offset, offset + 4);
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    const dataEnd = Math.min(buf.length, dataStart + chunkSize);
+
+    if (chunkId === 'fmt ' && dataEnd - dataStart >= 16) {
+      channels = buf.readUInt16LE(dataStart + 2);
+      sampleRate = buf.readUInt32LE(dataStart + 4);
+      bitsPerSample = buf.readUInt16LE(dataStart + 14);
+    } else if (chunkId === 'data') {
+      pcm = buf.subarray(dataStart, dataEnd);
+      break;
+    }
+    offset = dataStart + chunkSize + (chunkSize % 2);
+  }
+  return { sampleRate, channels, bitsPerSample, pcm };
+}
+
+function buildWavFromPcm(
+  pcm: Buffer,
+  sampleRate = 24000,
+  channels = 1,
+  bitsPerSample = 16
+): Buffer {
+  const byteRate = (sampleRate * channels * bitsPerSample) / 8;
+  const blockAlign = (channels * bitsPerSample) / 8;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16); // PCM fmt chunk size
+  header.writeUInt16LE(1, 20); // AudioFormat 1 = PCM
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+function concatWavBuffers(wavBuffers: Buffer[], gapMs = 260): {
+  wav: Buffer;
+  durationSec: number;
+} {
+  if (wavBuffers.length === 0) {
+    return { wav: buildWavFromPcm(Buffer.alloc(0)), durationSec: 0 };
+  }
+  const first = parseWavBuffer(wavBuffers[0]);
+  const bytesPerSample = Math.max(1, (first.channels * first.bitsPerSample) / 8);
+  const gapFrames = Math.round((first.sampleRate * gapMs) / 1000);
+  const gapBuffer = Buffer.alloc(gapFrames * bytesPerSample);
+
+  const pcmParts: Buffer[] = [];
+  for (let i = 0; i < wavBuffers.length; i++) {
+    const parsed = parseWavBuffer(wavBuffers[i]);
+    pcmParts.push(parsed.pcm);
+    if (i < wavBuffers.length - 1 && gapBuffer.length > 0) {
+      pcmParts.push(gapBuffer);
+    }
+  }
+  const fullPcm = Buffer.concat(pcmParts);
+  const wav = buildWavFromPcm(fullPcm, first.sampleRate, first.channels, first.bitsPerSample);
+  const durationSec = Number(
+    (fullPcm.length / (first.sampleRate * bytesPerSample)).toFixed(2)
+  );
+  return { wav, durationSec };
+}
+
 // Subject recognition based on numbered folder hierarchy + Portuguese keywords
 const SUBJECT_RECOGNITION_RULES: Array<{
   subjectId: string;
@@ -2269,6 +2508,617 @@ ${trimmedSource}`,
       console.error('Erro em /api/ai/rewrite-chapter:', err);
       res.status(502).json({
         error: 'Não foi possível reescrever este capítulo agora. Tente novamente em instantes.',
+      });
+    }
+  });
+
+  // =========================================================================
+  // STUDIO NEURAL TTS & PODCAST GENERATION ROUTES (Gemini 3.8 TTS + Helium)
+  // =========================================================================
+
+  const PODCAST_CACHE_PATH = path.resolve(__dirname, 'data', 'podcast-script-cache.json');
+  function loadPodcastScriptCache(): Record<string, unknown> {
+    try {
+      if (fs.existsSync(PODCAST_CACHE_PATH)) {
+        const raw = fs.readFileSync(PODCAST_CACHE_PATH, 'utf-8');
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore corrupt cache file
+    }
+    return {};
+  }
+  const podcastScriptDiskCache: Record<string, unknown> = loadPodcastScriptCache();
+  function savePodcastScriptCache(): void {
+    try {
+      const keys = Object.keys(podcastScriptDiskCache);
+      if (keys.length > 150) {
+        for (const k of keys.slice(0, keys.length - 120)) {
+          delete podcastScriptDiskCache[k];
+        }
+      }
+      fs.mkdirSync(path.dirname(PODCAST_CACHE_PATH), { recursive: true });
+      const tmpPath = `${PODCAST_CACHE_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(podcastScriptDiskCache), 'utf-8');
+      fs.renameSync(tmpPath, PODCAST_CACHE_PATH);
+    } catch (err) {
+      console.warn('Falha ao salvar cache em disco de podcasts:', err);
+    }
+  }
+
+  // Route 1: Professional Studio Neural Voice TTS (gemini-3.8-flash-lite-tts)
+  app.post('/api/ai/tts', async (req, res) => {
+    syncServerDailyUsage();
+
+    const { text, voice, style } = req.body ?? {};
+    if (typeof text !== 'string' || text.trim().length < 2) {
+      res.status(400).json({ error: 'Texto vazio para narração em áudio.' });
+      return;
+    }
+
+    const selectedVoice =
+      typeof voice === 'string' && VALID_TTS_VOICES.has(voice) ? voice : 'Charon';
+    const voiceStyle =
+      typeof style === 'string' && style.trim().length > 0
+        ? style.trim().slice(0, 220)
+        : 'Professor brasileiro de estúdio, voz natural, acolhedora, dicção cristalina, ritmo didático envolvente e bem pausado';
+
+    const cleanedText = cleanTextForSpeech(text.slice(0, 18000), false);
+    if (!cleanedText) {
+      res.status(400).json({ error: 'Não há texto falável neste trecho.' });
+      return;
+    }
+
+    const cacheKey = `tts_v1:${crypto
+      .createHash('sha256')
+      .update(`${selectedVoice}|${voiceStyle}|${cleanedText}`)
+      .digest('hex')}`;
+
+    const cached = getAudioCached(cacheKey);
+    if (cached) {
+      res.json({
+        audioBase64: cached.audioBase64,
+        mimeType: cached.mimeType,
+        durationSec: cached.durationSec,
+        cached: true,
+      });
+      return;
+    }
+
+    if (!checkRateLimit()) {
+      res.status(429).json({
+        error: 'Muitas solicitações de áudio simultâneas. Aguarde alguns segundos.',
+      });
+      return;
+    }
+
+    const audioAi = getAudioGeminiClient();
+    if (!audioAi) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY não configurada no servidor (Settings > Secrets).',
+      });
+      return;
+    }
+
+    try {
+      const chunks = splitTextIntoSpeechChunks(cleanedText, 1350).slice(0, 12);
+      const wavBuffers: Buffer[] = [];
+
+      for (const chunk of chunks) {
+        const interaction = await audioAi.interactions.create({
+          model: 'gemini-3.8-flash-lite-tts',
+          input: [
+            {
+              type: 'text',
+              text: chunk,
+              annotations: [
+                {
+                  type: 'speech_metadata',
+                  style: voiceStyle,
+                },
+              ],
+            },
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [
+              {
+                language: 'pt-BR',
+                voice: selectedVoice,
+              },
+            ],
+          } as Record<string, unknown>,
+          store: false,
+        } as Parameters<typeof audioAi.interactions.create>[0]);
+
+        const audio =
+          interaction && 'output_audio' in interaction
+            ? interaction.output_audio
+            : undefined;
+        if (!audio?.data) {
+          throw new Error('Modelo TTS não retornou áudio para um dos trechos.');
+        }
+        wavBuffers.push(Buffer.from(audio.data, 'base64'));
+      }
+
+      const { wav, durationSec } = concatWavBuffers(wavBuffers, 260);
+      const audioBase64 = wav.toString('base64');
+
+      setAudioCached(cacheKey, {
+        audioBase64,
+        mimeType: 'audio/wav',
+        durationSec,
+      });
+
+      serverAiRequestsToday += chunks.length;
+      serverAiEstimatedTokensToday += Math.ceil(cleanedText.length / 3);
+
+      res.json({
+        audioBase64,
+        mimeType: 'audio/wav',
+        durationSec,
+        cached: false,
+      });
+    } catch (err) {
+      console.error('Erro em /api/ai/tts:', err);
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(502).json({
+        error: 'Não foi possível gerar o áudio profissional agora. Tente novamente em instantes.',
+        detail: msg.slice(0, 220),
+      });
+    }
+  });
+
+  // Route 2: Generate Complete Audio-First Lesson Podcast Script (gemini-helium)
+  const PODCAST_SCRIPT_SCHEMA = {
+    type: 'object',
+    properties: {
+      episodeTitle: {
+        type: 'string',
+        description: 'Título envolvente de podcast jornalístico/educacional em português do Brasil.',
+      },
+      subtitle: {
+        type: 'string',
+        description: 'Descrição curta (1 frase) do que o ouvinte vai dominar ao ouvir o episódio inteiro.',
+      },
+      estimatedMinutes: {
+        type: 'integer',
+        description: 'Duração estimada total do podcast em minutos (entre 5 e 14).',
+      },
+      musicMood: {
+        type: 'string',
+        description: 'Clima musical sugerido: lofi_focus, warm_editorial ou calm_piano.',
+      },
+      segments: {
+        type: 'array',
+        description:
+          'De 5 a 8 blocos completos cobrindo 100% da aula: abertura, cada tema/capítulo, desafio de pausa para memória ativa e encerramento com pegadinhas Cebraspe.',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            title: { type: 'string', description: 'Nome curto do bloco para o índice do player.' },
+            kind: {
+              type: 'string',
+              description: 'Um de: intro, topic, pause_recall, trap_alert, outro.',
+            },
+            musicTransition: {
+              type: 'string',
+              description: 'Um de: intro_jingle, chapter_stinger, recall_chime, none, outro_fade.',
+            },
+            pauseAfterSec: {
+              type: 'integer',
+              description:
+                'Segundos de pausa musical após este bloco: 2 na intro, 3 entre tópicos, 6 em blocos de pergunta de pausa ativa (pause_recall), 0 no outro.',
+            },
+            pausePrompt: {
+              type: 'string',
+              description:
+                'Opcional: frase curta exibida na tela durante a pausa de reflexão (ex.: "Pense por 6 segundos: qual é a exceção dessa regra?").',
+            },
+            keyTakeaway: {
+              type: 'string',
+              description: 'Frase-chave objetiva (1 linha) para o ouvinte bater o olho e fixar.',
+            },
+            lines: {
+              type: 'array',
+              description: 'Falas naturais do roteiro deste bloco (entre 3 e 7 falas).',
+              items: {
+                type: 'object',
+                properties: {
+                  speaker: {
+                    type: 'string',
+                    description: 'Sempre "Caio" (no modo solo) ou alternando "Caio" e "Clara" (no modo dupla).',
+                  },
+                  text: {
+                    type: 'string',
+                    description:
+                      'Texto natural falado em português brasileiro de estúdio, sem markdown, sem "veja abaixo", explicando visualmente por áudio com analogias, ritmo e pausas.',
+                  },
+                  style: {
+                    type: 'string',
+                    description:
+                      'Direção vocal curta em inglês ou português (ex.: "Warm enthusiastic Brazilian teacher", "Curious engaged co-host").',
+                  },
+                },
+                required: ['speaker', 'text'],
+              },
+            },
+          },
+          required: ['id', 'title', 'kind', 'musicTransition', 'pauseAfterSec', 'keyTakeaway', 'lines'],
+        },
+      },
+    },
+    required: ['episodeTitle', 'subtitle', 'estimatedMinutes', 'musicMood', 'segments'],
+  };
+
+  app.post('/api/ai/podcast/script', async (req, res) => {
+    syncServerDailyUsage();
+
+    const {
+      lessonId,
+      subjectName,
+      lessonTitle,
+      format,
+      panorama,
+      chapters,
+      turboReview,
+      activeRecall,
+      forceRegenerate,
+    } = req.body ?? {};
+
+    if (!Array.isArray(chapters) || chapters.length === 0) {
+      res.status(400).json({ error: 'A aula precisa ter capítulos para gerar o podcast.' });
+      return;
+    }
+
+    const podcastFormat: 'dupla' | 'solo' = format === 'solo' ? 'solo' : 'dupla';
+
+    // Assemble complete lesson dossier covering 100% of chapters, tables, takeaways & traps
+    const lessonDossierParts: string[] = [
+      `DISCIPLINA: ${String(subjectName || 'Câmara dos Deputados')}`,
+      `AULA: ${String(lessonTitle || 'Aula completa')}`,
+    ];
+    if (panorama?.summary) {
+      lessonDossierParts.push(`PANORAMA: ${String(panorama.summary)}`);
+    }
+    if (panorama?.examStrategy) {
+      lessonDossierParts.push(`ESTRATÉGIA CEBRASPE: ${String(panorama.examStrategy)}`);
+    }
+
+    for (let i = 0; i < chapters.length; i++) {
+      const ch = chapters[i] as Record<string, unknown>;
+      const title = String(ch.title || `Capítulo ${i + 1}`);
+      const lead = ch.summaryLead ? `Ideia central: ${String(ch.summaryLead)}` : '';
+      const paras = Array.isArray(ch.paragraphs)
+        ? (ch.paragraphs as string[]).join('\n')
+        : '';
+      const takeaways = Array.isArray(ch.takeaways)
+        ? `Pontos-chave: ${(ch.takeaways as string[]).join(' | ')}`
+        : '';
+      let tableSummary = '';
+      if (ch.comparativeTable && typeof ch.comparativeTable === 'object') {
+        const tbl = ch.comparativeTable as {
+          title?: string;
+          headers?: string[];
+          rows?: string[][];
+        };
+        const rowsStr = (tbl.rows ?? [])
+          .slice(0, 6)
+          .map((r) => r.join(' — '))
+          .join('; ');
+        tableSummary = `Tabela comparativa (${tbl.title ?? ''}): ${rowsStr}`;
+      }
+      lessonDossierParts.push(
+        `\n--- CAPÍTULO ${i + 1}: ${title} ---\n${lead}\n${paras}\n${tableSummary}\n${takeaways}`
+      );
+    }
+
+    if (Array.isArray(turboReview) && turboReview.length > 0) {
+      lessonDossierParts.push(
+        `\n--- REVISÃO TURBO ---\n${(turboReview as string[]).join('\n')}`
+      );
+    }
+    if (Array.isArray(activeRecall) && activeRecall.length > 0) {
+      const recallLines = (activeRecall as Array<{ prompt?: string; expectedKeyPoints?: string[] }>)
+        .slice(0, 4)
+        .map((r) => `Pergunta: ${r.prompt ?? ''} | Resposta esperada: ${(r.expectedKeyPoints ?? []).join('; ')}`)
+        .join('\n');
+      lessonDossierParts.push(`\n--- PERGUNTAS DE RECUPERAÇÃO ATIVA ---\n${recallLines}`);
+    }
+
+    const fullDossier = lessonDossierParts.join('\n').slice(0, 32000);
+    const cacheKey = `podcast_script_v1:${podcastFormat}:${String(lessonId || '')}:${crypto
+      .createHash('sha256')
+      .update(fullDossier)
+      .digest('hex')}`;
+
+    if (!forceRegenerate) {
+      const memCached = getCached<Record<string, unknown>>(cacheKey);
+      if (memCached) {
+        res.json({ script: memCached, cached: true });
+        return;
+      }
+      if (podcastScriptDiskCache[cacheKey]) {
+        setCached(cacheKey, podcastScriptDiskCache[cacheKey]);
+        res.json({ script: podcastScriptDiskCache[cacheKey], cached: true });
+        return;
+      }
+    }
+
+    if (!checkRateLimit()) {
+      res.status(429).json({
+        error: 'Muitas solicitações simultâneas. Aguarde alguns segundos e tente novamente.',
+      });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY não configurada no servidor (Settings > Secrets).',
+      });
+      return;
+    }
+
+    const formatInstructions =
+      podcastFormat === 'dupla'
+        ? 'FORMATO DUPLA DE PODCAST ("CâmaraCast"): Dois apresentadores brasileiros com química real de estúdio:\n' +
+          '- "Caio": Professor Caio Mendes — mestre didático de pré-vestibular e concursos, voz segura, acolhedora e empolgante, explica cada conceito com analogias concretas e clareza cirúrgica.\n' +
+          '- "Clara": Jornalista e concurseira afiada — faz exatamente as perguntas que o ouvinte pensaria ("Peraí, Caio, então se o Cebraspe trocar essa palavra..."), resume em uma frase simples, traz exemplos práticos da redação/Câmara e reage naturalmente (pode usar breves transições naturais como "Faz total sentido!" ou "Ah, boa!").\n' +
+          'Alterne falas curtas e médias entre "Caio" e "Clara" (nunca monólogos intermináveis) para manter o foco de quem tem TDAH ouvindo no fone!'
+        : 'FORMATO SOLO GUIADO ("CâmaraCast"): Apenas o speaker "Caio" (Professor Caio Mendes), falando diretamente com o Carlos como um mentor particular de estúdio — voz próxima, energética na medida certa, usando perguntas retóricas, analogias visuais e pausas conscientes para quem estuda só ouvindo.';
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction:
+          'Você é o roteirista-chefe do podcast "CâmaraCast", o melhor podcast de preparação em áudio do Brasil para Analista Legislativo (Jornalismo) na Câmara dos Deputados (banca Cebraspe), feito sob medida para o Carlos (que estuda ouvindo e precisa de máxima clareza e engajamento para não se dispersar).\n\n' +
+          formatInstructions +
+          '\n\nREGRAS DE OURO PARA ÁUDIO (OBRIGATÓRIO):\n' +
+          '1) COBERTURA TOTAL: Cubra TODOS os capítulos e conceitos importantes da aula fornecida — não deixe nenhum tópico de fora! Agrupe em 5 a 8 blocos bem estruturados:\n' +
+          '   - Bloco 1 (`kind: "intro"`, `musicTransition: "intro_jingle"`, `pauseAfterSec: 2`): Abertura vibrante + mapa rápido dos tópicos do episódio.\n' +
+          '   - Blocos intermediários (`kind: "topic"`, `musicTransition: "chapter_stinger"`, `pauseAfterSec: 3`): Um bloco claro para cada grande assunto da aula. Explique "como se estivesse desenhando no ar" para quem está sem olhar a tela (NUNCA diga "como vemos na tabela abaixo" — diga "imagina dois lados bem separados..."). Traduza qualquer artigo de lei em português simples e dê um exemplo concreto!\n' +
+          '   - Bloco de Pausa Ativa (`kind: "pause_recall"`, `musicTransition: "recall_chime"`, `pauseAfterSec: 6`): Faça 1 ou 2 perguntas rápidas estilo Cebraspe, avise explicitamente "Vou soltar 6 segundos de música pra você tentar responder mentalmente agora..." (preencha `pausePrompt` com a pergunta curta!), e no bloco seguinte (`kind: "trap_alert"`, `musicTransition: "chapter_stinger"`, `pauseAfterSec: 3`) traga a resposta comentada + as top pegadinhas que o Cebraspe usa para derrubar candidatos.\n' +
+          '   - Bloco final (`kind: "outro"`, `musicTransition: "outro_fade"`, `pauseAfterSec: 0`): Checklist mental relâmpago de 3 pontos para gravar para a prova + despedida encorajadora.\n' +
+          '2) ESCRITA 100% FALADA: ZERO markdown (sem asteriscos `**`, sem `#`, sem listas com hífen). Escreva números e siglas como se falam (ex.: "artigo 58 da Constituição", "Regimento Interno", "parágrafo segundo"). Use `<breath>` ocasionalmente antes de explicações importantes para dar naturalidade de estúdio.\n' +
+          '3) RITMO DE ESTÚDIO: Cada fala deve ter entre 1 e 4 frases bem cadenciadas, com pontuação clara para a voz neural respirar e entonar com perfeição. Cada bloco deve ter entre 3 e 6 falas (total ~1.100 a 1.700 palavras no episódio inteiro — rico, completo e prazeroso de ouvir).',
+        input: `Crie o roteiro completo do episódio CâmaraCast cobrindo integralmente a aula abaixo:\n\n${fullDossier}`,
+        generation_config: {
+          thinking_level: 'low',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: PODCAST_SCRIPT_SCHEMA,
+        },
+      });
+
+      const rawJson = interaction.output_text?.trim();
+      if (!rawJson) {
+        res.status(502).json({ error: 'Não foi possível gerar o roteiro do podcast agora.' });
+        return;
+      }
+
+      const script = JSON.parse(rawJson) as Record<string, unknown>;
+      setCached(cacheKey, script);
+      podcastScriptDiskCache[cacheKey] = script;
+      savePodcastScriptCache();
+
+      serverAiRequestsToday += 1;
+      serverAiEstimatedTokensToday += Math.ceil((fullDossier.length + rawJson.length) / 4);
+
+      res.json({ script, cached: false });
+    } catch (err) {
+      console.error('Erro em /api/ai/podcast/script:', err);
+      res.status(502).json({
+        error: 'Não foi possível criar o roteiro do podcast agora. Tente novamente em instantes.',
+      });
+    }
+  });
+
+  // Route 3: Synthesize a Podcast Segment with Studio Multi-Speaker / Expressive Voice (gemini-3.8-flash-tts)
+  app.post('/api/ai/podcast/segment-audio', async (req, res) => {
+    syncServerDailyUsage();
+
+    const { format, lines, caioVoice, claraVoice } = req.body ?? {};
+    if (!Array.isArray(lines) || lines.length === 0) {
+      res.status(400).json({ error: 'Bloco sem falas para sintetizar.' });
+      return;
+    }
+
+    const podcastFormat: 'dupla' | 'solo' = format === 'solo' ? 'solo' : 'dupla';
+    const selectedCaioVoice =
+      typeof caioVoice === 'string' && VALID_TTS_VOICES.has(caioVoice) ? caioVoice : 'Charon';
+    const selectedClaraVoice =
+      typeof claraVoice === 'string' && VALID_TTS_VOICES.has(claraVoice) ? claraVoice : 'Kore';
+
+    const cleanedLines = (lines as Array<{ speaker?: string; text?: string; style?: string }>)
+      .map((line) => ({
+        speaker: line.speaker === 'Clara' && podcastFormat === 'dupla' ? 'Clara' : 'Caio',
+        text: cleanTextForSpeech(String(line.text || ''), true),
+        style: typeof line.style === 'string' ? line.style.trim().slice(0, 160) : '',
+      }))
+      .filter((l) => l.text.length > 0)
+      .slice(0, 14);
+
+    if (cleanedLines.length === 0) {
+      res.status(400).json({ error: 'Nenhuma fala válida neste bloco.' });
+      return;
+    }
+
+    const cacheKey = `pod_seg_v1:${podcastFormat}:${selectedCaioVoice}:${selectedClaraVoice}:${crypto
+      .createHash('sha256')
+      .update(JSON.stringify(cleanedLines))
+      .digest('hex')}`;
+
+    const cached = getAudioCached(cacheKey);
+    if (cached) {
+      res.json({
+        audioBase64: cached.audioBase64,
+        mimeType: cached.mimeType,
+        durationSec: cached.durationSec,
+        cached: true,
+      });
+      return;
+    }
+
+    if (!checkRateLimit()) {
+      res.status(429).json({
+        error: 'Muitas requisições de áudio simultâneas. Aguarde alguns segundos.',
+      });
+      return;
+    }
+
+    const audioAi = getAudioGeminiClient();
+    if (!audioAi) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY não configurada no servidor (Settings > Secrets).',
+      });
+      return;
+    }
+
+    try {
+      // Group lines into batches <= 1,650 chars so multi-speaker TTS always stays fast & crisp
+      const batches: Array<typeof cleanedLines> = [];
+      let currentBatch: typeof cleanedLines = [];
+      let currentLen = 0;
+
+      for (const line of cleanedLines) {
+        if (currentLen + line.text.length > 1650 && currentBatch.length > 0) {
+          batches.push(currentBatch);
+          currentBatch = [line];
+          currentLen = line.text.length;
+        } else {
+          currentBatch.push(line);
+          currentLen += line.text.length;
+        }
+      }
+      if (currentBatch.length > 0) batches.push(currentBatch);
+
+      const wavBuffers: Buffer[] = [];
+      const hasBothSpeakers =
+        podcastFormat === 'dupla' &&
+        cleanedLines.some((l) => l.speaker === 'Caio') &&
+        cleanedLines.some((l) => l.speaker === 'Clara');
+
+      for (const batch of batches) {
+        if (hasBothSpeakers) {
+          const inputBlocks = batch.map((line) => ({
+            type: 'text' as const,
+            text: `${line.speaker}: ${line.text}`,
+            annotations: [
+              {
+                type: 'speech_metadata' as const,
+                speaker: line.speaker,
+                style:
+                  line.style ||
+                  (line.speaker === 'Caio'
+                    ? 'Professor brasileiro carismático de podcast, voz masculina firme, acolhedora e didática em português do Brasil'
+                    : 'Apresentadora brasileira curiosa e inteligente de podcast, voz feminina natural, articulada e expressiva em português do Brasil'),
+              },
+            ],
+          }));
+
+          const interaction = await audioAi.interactions.create({
+            model: 'gemini-3.8-flash-tts',
+            input: inputBlocks,
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: {
+                speakers: [
+                  {
+                    speaker: 'Caio',
+                    voice: selectedCaioVoice,
+                    language: 'pt-BR',
+                  },
+                  {
+                    speaker: 'Clara',
+                    voice: selectedClaraVoice,
+                    language: 'pt-BR',
+                  },
+                ],
+              },
+            } as Record<string, unknown>,
+            store: false,
+          } as Parameters<typeof audioAi.interactions.create>[0]);
+
+          const audio =
+            interaction && 'output_audio' in interaction
+              ? interaction.output_audio
+              : undefined;
+          if (!audio?.data) {
+            throw new Error('Modelo TTS de podcast não retornou áudio.');
+          }
+          wavBuffers.push(Buffer.from(audio.data, 'base64'));
+        } else {
+          const combinedText = batch.map((l) => l.text).join(' <breath> ');
+          const interaction = await audioAi.interactions.create({
+            model: 'gemini-3.8-flash-tts',
+            input: [
+              {
+                type: 'text',
+                text: combinedText,
+                annotations: [
+                  {
+                    type: 'speech_metadata',
+                    style:
+                      'Professor brasileiro carismático de podcast educacional em estúdio, voz quente, dicção impecável, ritmo envolvente com pausas naturais',
+                  },
+                ],
+              },
+            ],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [
+                {
+                  language: 'pt-BR',
+                  voice: selectedCaioVoice,
+                },
+              ],
+            } as Record<string, unknown>,
+            store: false,
+          } as Parameters<typeof audioAi.interactions.create>[0]);
+
+          const audio =
+            interaction && 'output_audio' in interaction
+              ? interaction.output_audio
+              : undefined;
+          if (!audio?.data) {
+            throw new Error('Modelo TTS de podcast solo não retornou áudio.');
+          }
+          wavBuffers.push(Buffer.from(audio.data, 'base64'));
+        }
+      }
+
+      const { wav, durationSec } = concatWavBuffers(wavBuffers, 180);
+      const audioBase64 = wav.toString('base64');
+
+      setAudioCached(cacheKey, {
+        audioBase64,
+        mimeType: 'audio/wav',
+        durationSec,
+      });
+
+      serverAiRequestsToday += batches.length;
+      serverAiEstimatedTokensToday += Math.ceil(
+        cleanedLines.reduce((acc, l) => acc + l.text.length, 0) / 3
+      );
+
+      res.json({
+        audioBase64,
+        mimeType: 'audio/wav',
+        durationSec,
+        cached: false,
+      });
+    } catch (err) {
+      console.error('Erro em /api/ai/podcast/segment-audio:', err);
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(502).json({
+        error: 'Não foi possível gravar o áudio deste bloco do podcast agora.',
+        detail: msg.slice(0, 220),
       });
     }
   });

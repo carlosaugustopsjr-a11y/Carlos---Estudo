@@ -4,6 +4,7 @@ import {
   INITIAL_ACHIEVEMENTS,
   MOTIVATIONAL_MESSAGES_PT,
 } from '../data/demoData';
+import { upgradeAllEmptyLessonsInState } from '../data/preparedLessonsCatalog';
 import type {
   AdaptiveDaySchedule,
   AnnotationColor,
@@ -543,52 +544,54 @@ function hydrateInitialState(): StudyAppState {
       ? ''
       : saved.lastActiveDate;
 
-  return ensureDec18ProtectedAndUnlocked({
-    ...saved,
-    version: 4,
-    settings: {
-      ...saved.settings,
-      introDayMinutes: 0,
-      intensiveDayMinutes: saved.settings.intensiveDayMinutes || 480,
-      driveFolderId: saved.settings.driveFolderId ?? AUTHORIZED_DRIVE_FOLDER_ID,
-      // Always keep Drive sync & Drive cloud cache enabled by default
-      driveAutoSyncOnOpen: true,
-      driveCloudCacheEnabled: saved.settings.driveCloudCacheEnabled ?? true,
-      offlineMode: saved.settings.offlineMode ?? false,
-      freeLessonAccess: saved.settings.freeLessonAccess ?? true,
-      aiEnabled: (saved.version ?? 0) < 4 ? true : (saved.settings.aiEnabled ?? true),
-      aiTokensEstimatedToday: saved.settings.aiTokensEstimatedToday ?? 0,
-    },
-    flashcards: migratedFlashcards,
-    mistakes: migratedMistakes,
-    achievements: migratedAchievements,
-    scheduleOverrides: nextOverrides,
-    streakDays: migratedStreakDays,
-    longestStreak: migratedLongestStreak,
-    lastActiveDate: migratedLastActiveDate,
-    driveSyncHistory: saved.driveSyncHistory ?? [],
-    processingQueue: saved.processingQueue ?? [],
-    pdfAnnotations: saved.pdfAnnotations ?? [],
-    pdfBookmarks: saved.pdfBookmarks ?? [],
-    commitment: saved.commitment
-      ? {
-          ...createInitialCommitmentState(),
-          ...saved.commitment,
-          config: {
-            ...DEFAULT_COMMITMENT_CONFIG,
-            ...(saved.commitment.config ?? {}),
-          },
-        }
-      : createInitialCommitmentState(),
-    inauguralLesson: saved.inauguralLesson
-      ? {
-          ...createInitialInauguralLessonState(),
-          ...saved.inauguralLesson,
-        }
-      : createInitialInauguralLessonState(),
-    offlineSubjectPacks: saved.offlineSubjectPacks ?? {},
-    pomodoro: pomo,
-  });
+  return upgradeAllEmptyLessonsInState(
+    ensureDec18ProtectedAndUnlocked({
+      ...saved,
+      version: 4,
+      settings: {
+        ...saved.settings,
+        introDayMinutes: 0,
+        intensiveDayMinutes: saved.settings.intensiveDayMinutes || 480,
+        driveFolderId: saved.settings.driveFolderId ?? AUTHORIZED_DRIVE_FOLDER_ID,
+        // Always keep Drive sync & Drive cloud cache enabled by default
+        driveAutoSyncOnOpen: true,
+        driveCloudCacheEnabled: saved.settings.driveCloudCacheEnabled ?? true,
+        offlineMode: saved.settings.offlineMode ?? false,
+        freeLessonAccess: saved.settings.freeLessonAccess ?? true,
+        aiEnabled: (saved.version ?? 0) < 4 ? true : (saved.settings.aiEnabled ?? true),
+        aiTokensEstimatedToday: saved.settings.aiTokensEstimatedToday ?? 0,
+      },
+      flashcards: migratedFlashcards,
+      mistakes: migratedMistakes,
+      achievements: migratedAchievements,
+      scheduleOverrides: nextOverrides,
+      streakDays: migratedStreakDays,
+      longestStreak: migratedLongestStreak,
+      lastActiveDate: migratedLastActiveDate,
+      driveSyncHistory: saved.driveSyncHistory ?? [],
+      processingQueue: saved.processingQueue ?? [],
+      pdfAnnotations: saved.pdfAnnotations ?? [],
+      pdfBookmarks: saved.pdfBookmarks ?? [],
+      commitment: saved.commitment
+        ? {
+            ...createInitialCommitmentState(),
+            ...saved.commitment,
+            config: {
+              ...DEFAULT_COMMITMENT_CONFIG,
+              ...(saved.commitment.config ?? {}),
+            },
+          }
+        : createInitialCommitmentState(),
+      inauguralLesson: saved.inauguralLesson
+        ? {
+            ...createInitialInauguralLessonState(),
+            ...saved.inauguralLesson,
+          }
+        : createInitialInauguralLessonState(),
+      offlineSubjectPacks: saved.offlineSubjectPacks ?? {},
+      pomodoro: pomo,
+    })
+  );
 }
 
 export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {

@@ -6,6 +6,7 @@ import type {
   StudyAppState,
 } from '../types/study';
 import { createInitialInauguralLessonState } from './commitment';
+import { upgradeAllEmptyLessonsInState } from '../data/preparedLessonsCatalog';
 
 function unionStrings(a?: string[], b?: string[]): string[] {
   return Array.from(new Set([...(a ?? []), ...(b ?? [])]));
@@ -226,6 +227,14 @@ export function hasLocalProgressAheadOfRemote(
   if ((local.lessons?.length ?? 0) > (remote.lessons?.length ?? 0)) return true;
   if ((local.libraryDocuments?.length ?? 0) > (remote.libraryDocuments?.length ?? 0)) return true;
 
+  const localPreparedLessons = (local.lessons ?? []).filter(
+    (l) => l.hasContent && (l.chapters?.length ?? 0) > 0
+  ).length;
+  const remotePreparedLessons = (remote.lessons ?? []).filter(
+    (l) => l.hasContent && (l.chapters?.length ?? 0) > 0
+  ).length;
+  if (localPreparedLessons > remotePreparedLessons) return true;
+
   const localMaxFormatVersion = (local.lessons ?? []).reduce(
     (acc, l) =>
       acc +
@@ -285,8 +294,9 @@ export function mergeCloudAndLocalState(
     }
   }
 
-  // Merge lessons preserving whichever copy has newer lossless textFormatVersion & rewritten didactic chapters
+  // Merge lessons preserving whichever copy has full prepared content, newer lossless textFormatVersion & rewritten didactic chapters
   const scoreLessonQuality = (lesson: StudyAppState['lessons'][number]) =>
+    (lesson.hasContent && (lesson.chapters?.length ?? 0) > 0 ? 1000 : 0) +
     (lesson.textFormatVersion ?? 0) +
     (lesson.chapters ?? []).reduce(
       (acc, ch) => acc + (ch.didacticRewriteVersion ?? 0) * 10,
@@ -362,5 +372,11 @@ export function mergeCloudAndLocalState(
     offlineSubjectPacks: local.offlineSubjectPacks ?? {},
   };
 
-  return { merged, shouldPushMergedBack: localAhead };
+  const upgradedMerged = upgradeAllEmptyLessonsInState(merged);
+  const upgradedAnyEmptyLesson = upgradedMerged !== merged;
+
+  return {
+    merged: upgradedMerged,
+    shouldPushMergedBack: localAhead || upgradedAnyEmptyLesson,
+  };
 }

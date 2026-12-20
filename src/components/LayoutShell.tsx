@@ -12,8 +12,8 @@ import {
   CloudOff,
   Compass,
   Eye,
-  EyeOff,
   FileCheck2,
+  Focus,
   FolderOpen,
   GraduationCap,
   Layers,
@@ -331,7 +331,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                 </>
               ) : (
                 <>
-                  <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                  <Focus className="w-3.5 h-3.5 shrink-0" />
                   <span className="hidden sm:inline">Sem distrações</span>
                 </>
               )}

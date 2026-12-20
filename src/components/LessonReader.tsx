@@ -9,8 +9,12 @@ import {
   Eye,
   EyeOff,
   FileText,
+  Headphones,
   Highlighter,
   ListChecks,
+  Loader2,
+  Pause,
+  Play,
   RefreshCw,
   Repeat,
   RotateCcw,
@@ -54,6 +58,12 @@ import {
   type PendingTextSelection,
 } from './LessonHighlightToolbar';
 import { SourceReferenceBar } from './SourceReferenceBar';
+import { LessonPodcastStudio } from './LessonPodcastStudio';
+import {
+  fetchNeuralTtsAudio,
+  TTS_VOICE_OPTIONS,
+  type TtsVoiceId,
+} from '../utils/podcastAudioEngine';
 
 const STAGES: Array<{ id: LessonStageId; number: string; label: string }> = [
   { id: 'panorama', number: '1', label: 'Panorama estratégico' },
@@ -101,6 +111,7 @@ export const LessonReader: React.FC<{
   const checklist = getLessonUnlockChecklist(lesson);
   const subject = state.subjects.find((s) => s.id === lesson.subjectId);
   const [showQuickNotes, setShowQuickNotes] = useState(false);
+  const [showPodcastStudio, setShowPodcastStudio] = useState(false);
   const [smartBoldingEnabled, setSmartBoldingEnabled] = useState(true);
   const [rebuildingFromPdf, setRebuildingFromPdf] = useState(false);
   const autoRebuiltLessonIdsRef = useRef<Set<string>>(new Set());
@@ -321,12 +332,24 @@ export const LessonReader: React.FC<{
     setPendingSelection(null);
   };
 
-  // Text-to-Speech State (Stage 2)
+  // Neural Studio Voice State (Stage 2 & Chapter reading via Gemini 3.8 TTS)
   const [ttsPlaying, setTtsPlaying] = useState(false);
+  const [ttsPaused, setTtsPaused] = useState(false);
+  const [ttsLoading, setTtsLoading] = useState(false);
+  const [ttsActiveTargetId, setTtsActiveTargetId] = useState<string | null>(null);
+  const [ttsActiveLabel, setTtsActiveLabel] = useState<string>('');
+  const [ttsVoice, setTtsVoice] = useState<TtsVoiceId>('Charon');
   const [ttsRate, setTtsRate] = useState(1.0);
   const [ttsLoop, setTtsLoop] = useState(false);
+  const [ttsCurrentTime, setTtsCurrentTime] = useState(0);
+  const [ttsDuration, setTtsDuration] = useState(0);
   const ttsLoopRef = useRef(ttsLoop);
   ttsLoopRef.current = ttsLoop;
+  const ttsRateRef = useRef(ttsRate);
+  ttsRateRef.current = ttsRate;
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsBlobUrlRef = useRef<string | null>(null);
+  const ttsRequestTokenRef = useRef(0);
 
   // Stage 3 Active Recall local reveal state
   const [revealedRecall, setRevealedRecall] = useState<Record<string, boolean>>({});
@@ -345,38 +368,167 @@ export const LessonReader: React.FC<{
   const [cardIdx, setCardIdx] = useState(0);
   const [cardFlipped, setCardFlipped] = useState(false);
 
+  const stopTts = () => {
+    ttsRequestTokenRef.current += 1;
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.pause();
+      ttsAudioRef.current.currentTime = 0;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setTtsPlaying(false);
+    setTtsPaused(false);
+    setTtsLoading(false);
+    setTtsActiveTargetId(null);
+    setTtsCurrentTime(0);
+  };
+
+  // Apply playbackRate live without pitch distortion
+  useEffect(() => {
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.playbackRate = ttsRate;
+      const el = ttsAudioRef.current as HTMLAudioElement & {
+        preservesPitch?: boolean;
+        webkitPreservesPitch?: boolean;
+      };
+      if ('preservesPitch' in el) el.preservesPitch = true;
+      if ('webkitPreservesPitch' in el) el.webkitPreservesPitch = true;
+    }
+  }, [ttsRate]);
+
   // Stop speech when leaving lesson or switching stages
   useEffect(() => {
     return () => {
+      ttsRequestTokenRef.current += 1;
+      if (ttsAudioRef.current) {
+        ttsAudioRef.current.pause();
+        ttsAudioRef.current.src = '';
+      }
+      if (ttsBlobUrlRef.current) {
+        URL.revokeObjectURL(ttsBlobUrlRef.current);
+        ttsBlobUrlRef.current = null;
+      }
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
     };
   }, [lesson.id, activeLessonStage]);
 
-  const stopTts = () => {
+  const togglePauseResumeTts = () => {
+    const el = ttsAudioRef.current;
+    if (!el || !el.src) return;
+    if (ttsPaused) {
+      void el.play();
+      setTtsPaused(false);
+      setTtsPlaying(true);
+    } else {
+      el.pause();
+      setTtsPaused(true);
+      setTtsPlaying(false);
+    }
+  };
+
+  const speakChapterText = async (
+    chapterText: string,
+    targetId = 'full-lesson',
+    label = lesson.title
+  ) => {
+    const token = ++ttsRequestTokenRef.current;
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.pause();
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
-    setTtsPlaying(false);
-  };
 
-  const speakChapterText = (chapterText: string) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(chapterText.replace(/\*\*/g, ''));
-    utterance.lang = 'pt-BR';
-    utterance.rate = ttsRate;
-    utterance.onend = () => {
-      if (ttsLoopRef.current) {
-        speakChapterText(chapterText);
-      } else {
-        setTtsPlaying(false);
+    setTtsLoading(true);
+    setTtsPlaying(false);
+    setTtsPaused(false);
+    setTtsActiveTargetId(targetId);
+    setTtsActiveLabel(label);
+    setTtsCurrentTime(0);
+    setTtsDuration(0);
+
+    try {
+      const result = await fetchNeuralTtsAudio({
+        text: chapterText,
+        voice: ttsVoice,
+      });
+
+      if (ttsRequestTokenRef.current !== token) {
+        URL.revokeObjectURL(result.blobUrl);
+        return;
       }
-    };
-    utterance.onerror = () => setTtsPlaying(false);
-    setTtsPlaying(true);
-    window.speechSynthesis.speak(utterance);
+
+      if (ttsBlobUrlRef.current) {
+        URL.revokeObjectURL(ttsBlobUrlRef.current);
+      }
+      ttsBlobUrlRef.current = result.blobUrl;
+
+      if (!ttsAudioRef.current) {
+        ttsAudioRef.current = new Audio();
+      }
+      const el = ttsAudioRef.current;
+      el.src = result.blobUrl;
+      el.playbackRate = ttsRateRef.current;
+      const elWithPitch = el as HTMLAudioElement & {
+        preservesPitch?: boolean;
+        webkitPreservesPitch?: boolean;
+      };
+      if ('preservesPitch' in elWithPitch) elWithPitch.preservesPitch = true;
+      if ('webkitPreservesPitch' in elWithPitch) elWithPitch.webkitPreservesPitch = true;
+
+      el.onloadedmetadata = () => {
+        if (ttsRequestTokenRef.current !== token) return;
+        if (Number.isFinite(el.duration) && el.duration > 0) {
+          setTtsDuration(el.duration);
+        }
+      };
+      el.ontimeupdate = () => {
+        if (ttsRequestTokenRef.current !== token) return;
+        setTtsCurrentTime(el.currentTime || 0);
+        if (Number.isFinite(el.duration) && el.duration > 0) {
+          setTtsDuration(el.duration);
+        }
+      };
+      el.onended = () => {
+        if (ttsRequestTokenRef.current !== token) return;
+        if (ttsLoopRef.current) {
+          el.currentTime = 0;
+          void el.play();
+        } else {
+          setTtsPlaying(false);
+          setTtsPaused(false);
+          setTtsActiveTargetId(null);
+        }
+      };
+      el.onerror = () => {
+        if (ttsRequestTokenRef.current !== token) return;
+        setTtsPlaying(false);
+        setTtsLoading(false);
+      };
+
+      setTtsLoading(false);
+      setTtsDuration(result.durationSec || 0);
+      await el.play();
+      setTtsPlaying(true);
+    } catch (err) {
+      if (ttsRequestTokenRef.current !== token) return;
+      setTtsLoading(false);
+      setTtsPlaying(false);
+      setTtsActiveTargetId(null);
+      pushToast({
+        title: offlineMode
+          ? 'Áudio de estúdio indisponível offline'
+          : 'Não foi possível gerar o áudio profissional',
+        description:
+          err instanceof Error
+            ? err.message
+            : 'Verifique sua conexão e tente novamente em instantes.',
+        tone: 'gold',
+      });
+    }
   };
 
   const lessonQuestions = state.questions.filter((q) =>
@@ -422,7 +574,22 @@ export const LessonReader: React.FC<{
     setRecoveryMode(onlyMissed);
   };
 
-  if (!lesson.hasContent) {
+  const autoPrepareTriggeredRef = useRef<string | null>(null);
+  useEffect(() => {
+    if ((!lesson.hasContent || lesson.chapters.length === 0) && lesson.sourceDocumentId) {
+      if (autoPrepareTriggeredRef.current === lesson.id) return;
+      autoPrepareTriggeredRef.current = lesson.id;
+      setRebuildingFromPdf(true);
+      void rebuildLessonTextFromPdf(lesson.id, {
+        forceReextractPdf: true,
+        silent: true,
+      }).finally(() => {
+        setRebuildingFromPdf(false);
+      });
+    }
+  }, [lesson.id, lesson.hasContent, lesson.chapters.length, lesson.sourceDocumentId, rebuildLessonTextFromPdf]);
+
+  if (!lesson.hasContent || lesson.chapters.length === 0) {
     return (
       <div className="space-y-6">
         <button
@@ -435,21 +602,34 @@ export const LessonReader: React.FC<{
         </button>
 
         <div className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] p-8 text-center max-w-2xl mx-auto space-y-4">
+          <div className="w-11 h-11 rounded-2xl bg-[#EAE2F8] dark:bg-[#2A2340] text-[#7E5BB0] dark:text-[#C5AEEC] flex items-center justify-center mx-auto">
+            <RefreshCw className={`w-5 h-5 ${rebuildingFromPdf ? 'animate-spin' : ''}`} />
+          </div>
           <p className="text-xs font-medium text-[#697386] dark:text-[#A1A8BD]">
-            {subject?.code}. {subject?.name} · Conteúdo pendente
+            {subject?.code}. {subject?.name}
           </p>
           <h2 className="text-xl font-semibold">{lesson.title}</h2>
           <p className="text-sm text-[#697386] dark:text-[#A1A8BD] leading-relaxed">
-            {lesson.subtitle} Para manter rigor e fidelidade ao edital, esta aula não possui conteúdo fictício gerado automaticamente. Envie o PDF correspondente na Biblioteca para iniciar a organização por páginas.
+            {rebuildingFromPdf
+              ? 'Preparando automaticamente os capítulos didáticos desta aula para leitura imediata...'
+              : 'Sincronizando o conteúdo preparado desta aula. Você pode tentar recarregar agora ou voltar à trilha.'}
           </p>
-          <div className="pt-2 flex justify-center gap-3">
-            <button
-              type="button"
-              onClick={() => setActiveSection('biblioteca')}
-              className="px-4 py-2.5 rounded-xl bg-[#9674C4] hover:bg-[#815EB2] text-white text-sm font-medium"
-            >
-              Enviar PDF na Biblioteca
-            </button>
+          <div className="pt-2 flex flex-wrap justify-center gap-3">
+            {lesson.sourceDocumentId && !rebuildingFromPdf && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRebuildingFromPdf(true);
+                  void rebuildLessonTextFromPdf(lesson.id, {
+                    forceReextractPdf: true,
+                    silent: false,
+                  }).finally(() => setRebuildingFromPdf(false));
+                }}
+                className="px-4 py-2.5 rounded-xl bg-[#9674C4] hover:bg-[#815EB2] text-white text-sm font-medium"
+              >
+                Preparar aula agora
+              </button>
+            )}
             <button
               type="button"
               onClick={onBackToPath}
@@ -493,6 +673,22 @@ export const LessonReader: React.FC<{
 
         {!state.pomodoro.distractionFree && (
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                stopTts();
+                setShowPodcastStudio((v) => !v);
+              }}
+              className={`px-3.5 py-2 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                showPodcastStudio
+                  ? 'bg-[#9674C4] border-[#9674C4] text-white'
+                  : 'border-[#C9B3EC] dark:border-[#49376B] bg-[#EFE9FA] dark:bg-[#271F3B] text-[#4C3575] dark:text-[#D9C8F7] hover:bg-[#E4D8F8] dark:hover:bg-[#31274A]'
+              }`}
+            >
+              <Headphones className="w-3.5 h-3.5" />
+              <span>{showPodcastStudio ? 'Fechar Podcast' : 'Podcast da aula'}</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setShowQuickNotes((v) => !v)}
@@ -557,6 +753,17 @@ export const LessonReader: React.FC<{
           </div>
         )}
       </div>
+
+      {/* CâmaraCast Full-Lesson Podcast Studio */}
+      {showPodcastStudio && (
+        <LessonPodcastStudio
+          lesson={lesson}
+          subjectName={subject?.name ?? 'Câmara dos Deputados'}
+          offlineMode={offlineMode}
+          onClose={() => setShowPodcastStudio(false)}
+          onStartAudio={stopTts}
+        />
+      )}
 
       {/* Quick Inline Personal Notes Panel (Effortless access while studying) */}
       {showQuickNotes && (
@@ -807,31 +1014,87 @@ export const LessonReader: React.FC<{
                     <span>Negrito guiado</span>
                   </button>
 
-                  {ttsPlaying ? (
+                  {ttsLoading ? (
                     <button
                       type="button"
                       onClick={stopTts}
-                      className="px-3 py-1.5 rounded-lg bg-[#F8DFE7] dark:bg-[#36202A] text-xs font-medium inline-flex items-center gap-1.5"
+                      className="px-3 py-1.5 rounded-lg bg-[#EFE9FA] dark:bg-[#271F3B] text-[#5B3D8F] dark:text-[#D3C0F5] text-xs font-medium inline-flex items-center gap-1.5"
                     >
-                      <Square className="w-3 h-3 fill-current" />
-                      <span>Parar áudio</span>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Preparando voz...</span>
                     </button>
+                  ) : ttsPlaying || ttsPaused ? (
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={togglePauseResumeTts}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#E9DFF8] dark:bg-[#2D2340] text-[#4C3575] dark:text-[#D5C3F5] text-xs font-medium inline-flex items-center gap-1"
+                      >
+                        {ttsPaused ? (
+                          <>
+                            <Play className="w-3 h-3 fill-current" />
+                            <span>Continuar</span>
+                          </>
+                        ) : (
+                          <>
+                            <Pause className="w-3 h-3 fill-current" />
+                            <span>Pausar</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={stopTts}
+                        aria-label="Parar áudio"
+                        className="px-2.5 py-1.5 rounded-lg bg-[#F8DFE7] dark:bg-[#36202A] text-xs font-medium inline-flex items-center gap-1"
+                      >
+                        <Square className="w-3 h-3 fill-current" />
+                        <span>Parar</span>
+                      </button>
+                    </div>
                   ) : (
                     <button
                       type="button"
                       onClick={() =>
-                        speakChapterText(
+                        void speakChapterText(
                           lesson.chapters
                             .map((c) => `${c.title}. ${c.paragraphs.join(' ')}`)
-                            .join(' ')
+                            .join('\n\n'),
+                          'full-lesson',
+                          `Aula completa · ${lesson.title}`
                         )
                       }
                       className="px-3 py-1.5 rounded-lg bg-[#F3F4F9] dark:bg-[#222536] hover:bg-[#E9DFF8]/60 dark:hover:bg-[#2D2340] text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
                     >
                       <Volume2 className="w-3.5 h-3.5 text-[#7B58AD] dark:text-[#C5AEED]" />
-                      <span>Ouvir aula</span>
+                      <span>Ouvir aula (voz HD)</span>
                     </button>
                   )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopTts();
+                      setShowPodcastStudio(true);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#EFE9FA] dark:bg-[#271F3B] hover:bg-[#E4D8F8] dark:hover:bg-[#32274D] text-[#4C3575] dark:text-[#D9C8F7] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <Headphones className="w-3.5 h-3.5" />
+                    <span>Gerar Podcast</span>
+                  </button>
+
+                  <select
+                    aria-label="Voz de estúdio"
+                    value={ttsVoice}
+                    onChange={(e) => setTtsVoice(e.target.value as TtsVoiceId)}
+                    className="px-2 py-1.5 rounded-lg border border-[#E5E7F0] dark:border-[#2C3044] bg-[#F8F9FC] dark:bg-[#12131C] text-xs font-medium"
+                  >
+                    {TTS_VOICE_OPTIONS.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label}
+                      </option>
+                    ))}
+                  </select>
 
                   <select
                     aria-label="Velocidade de leitura"
@@ -861,6 +1124,49 @@ export const LessonReader: React.FC<{
                   </button>
                 </div>
               </div>
+
+              {/* Active Neural Studio Voice Mini-Player Bar */}
+              {(ttsPlaying || ttsPaused || ttsLoading) && (
+                <div className="rounded-2xl bg-[#F6F2FC] dark:bg-[#221D33] border border-[#D5C3F0] dark:border-[#3E325D] px-4 py-3 flex flex-col sm:flex-row sm:items-center gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <div className="w-8 h-8 rounded-xl bg-[#9674C4] text-white flex items-center justify-center shrink-0">
+                      {ttsLoading ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Volume2 className="w-4 h-4" />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-[#252638] dark:text-[#F1F2F8] truncate">
+                        {ttsLoading ? 'Gravando narração de estúdio...' : ttsActiveLabel}
+                      </p>
+                      <div className="flex items-center gap-2 mt-1">
+                        <input
+                          type="range"
+                          min={0}
+                          max={Math.max(1, ttsDuration)}
+                          step={0.25}
+                          value={Math.min(ttsCurrentTime, Math.max(1, ttsDuration))}
+                          disabled={ttsLoading || ttsDuration <= 0}
+                          onChange={(e) => {
+                            const next = Number(e.target.value);
+                            if (ttsAudioRef.current) ttsAudioRef.current.currentTime = next;
+                            setTtsCurrentTime(next);
+                          }}
+                          aria-label="Progresso da narração"
+                          className="w-full accent-[#9674C4] h-1.5 cursor-pointer"
+                        />
+                        <span className="text-[11px] font-mono text-[#697386] dark:text-[#A1A8BD] tabular-nums shrink-0">
+                          {Math.floor(ttsCurrentTime / 60)}:
+                          {String(Math.floor(ttsCurrentTime % 60)).padStart(2, '0')} /{' '}
+                          {Math.floor(ttsDuration / 60)}:
+                          {String(Math.floor(ttsDuration % 60)).padStart(2, '0')}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Chapters */}
               {(() => {
@@ -963,17 +1269,43 @@ export const LessonReader: React.FC<{
                         </div>
                         <button
                           type="button"
-                          onClick={() =>
-                            speakChapterText(
-                              `${chapter.title}. ${structuredBlocks
+                          onClick={() => {
+                            if (ttsActiveTargetId === chapter.id && (ttsPlaying || ttsPaused)) {
+                              togglePauseResumeTts();
+                              return;
+                            }
+                            void speakChapterText(
+                              `${chapter.title}. ${
+                                chapter.didacticSummaryLead ? `${chapter.didacticSummaryLead}. ` : ''
+                              }${structuredBlocks
                                 .map((b) => (b.items ? b.items.join('. ') : b.text ?? ''))
-                                .join(' ')}`
-                            )
-                          }
-                          className="text-xs font-medium text-[#697386] dark:text-[#A1A8BD] hover:text-[#9674C4] inline-flex items-center gap-1 py-1"
+                                .join(' ')}`,
+                              chapter.id,
+                              `Cap. ${chapter.number} · ${cleanRawPdfText(chapter.title)}`
+                            );
+                          }}
+                          className={`text-xs font-medium inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-colors ${
+                            ttsActiveTargetId === chapter.id
+                              ? 'bg-[#E9DFF8] dark:bg-[#2D2340] text-[#4C3575] dark:text-[#D5C3F5]'
+                              : 'text-[#697386] dark:text-[#A1A8BD] hover:text-[#9674C4] hover:bg-[#F3F4F9] dark:hover:bg-[#222536]'
+                          }`}
                         >
-                          <Volume2 className="w-3.5 h-3.5" />
-                          <span>Ouvir capítulo</span>
+                          {ttsActiveTargetId === chapter.id && ttsLoading ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>Preparando voz...</span>
+                            </>
+                          ) : ttsActiveTargetId === chapter.id && ttsPlaying ? (
+                            <>
+                              <Pause className="w-3.5 h-3.5 fill-current" />
+                              <span>Pausar capítulo</span>
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="w-3.5 h-3.5" />
+                              <span>Ouvir capítulo</span>
+                            </>
+                          )}
                         </button>
                       </div>
 
