@@ -135,6 +135,117 @@ async function safeFetchJson<T extends { error?: string }>(
   return parsed;
 }
 
+/**
+ * Safari-safe audio fetch helper:
+ * - Requests raw binary `audio/wav` (33% smaller, zero JSON.parse/atob overhead on iPhone Safari)
+ * - Falls back gracefully to JSON if server returns JSON
+ * - Automatically retries once on transient 502/503/504/network blips
+ */
+async function fetchAudioBinaryOrJson(
+  url: string,
+  body: Record<string, unknown>,
+  fallbackError: string
+): Promise<{
+  arrayBuffer: ArrayBuffer;
+  mimeType: string;
+  durationSec: number;
+  cached: boolean;
+}> {
+  let lastError: Error | null = null;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      await new Promise((r) => window.setTimeout(r, 650));
+    }
+
+    let resp: Response;
+    try {
+      resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'audio/wav, application/json',
+        },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      lastError = new Error(
+        'Sem conexão com o servidor de áudio. Verifique seu Wi-Fi e tente novamente.'
+      );
+      continue;
+    }
+
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+
+    if (resp.ok && contentType.includes('audio/')) {
+      const arrayBuffer = await resp.arrayBuffer();
+      if (arrayBuffer.byteLength > 44) {
+        const headerDur = Number(resp.headers.get('x-audio-duration') || '0');
+        const durationSec =
+          Number.isFinite(headerDur) && headerDur > 0
+            ? headerDur
+            : Number(((arrayBuffer.byteLength - 44) / 48000).toFixed(2));
+        return {
+          arrayBuffer,
+          mimeType: 'audio/wav',
+          durationSec,
+          cached: resp.headers.get('x-audio-cached') === '1',
+        };
+      }
+      lastError = new Error(fallbackError);
+      continue;
+    }
+
+    // Parse JSON or HTML error safely without Safari pattern-match exceptions
+    const rawText = await resp.text();
+    let parsed: {
+      audioBase64?: string;
+      mimeType?: string;
+      durationSec?: number;
+      cached?: boolean;
+      error?: string;
+    } | null = null;
+
+    if (rawText && rawText.trim()) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (resp.ok && parsed?.audioBase64) {
+      const arrayBuffer = base64ToArrayBuffer(parsed.audioBase64);
+      if (arrayBuffer.byteLength > 44) {
+        return {
+          arrayBuffer,
+          mimeType: parsed.mimeType || 'audio/wav',
+          durationSec: parsed.durationSec || Number(((arrayBuffer.byteLength - 44) / 48000).toFixed(2)),
+          cached: Boolean(parsed.cached),
+        };
+      }
+    }
+
+    const retryable =
+      resp.status === 429 ||
+      resp.status === 502 ||
+      resp.status === 503 ||
+      resp.status === 504;
+
+    if (!parsed && (resp.status === 404 || retryable)) {
+      lastError = new Error(
+        'O servidor de áudio está atualizando. Recarregue a página uma vez e aperte o play novamente.'
+      );
+    } else {
+      lastError = new Error(parsed?.error || fallbackError);
+    }
+
+    if (!retryable) break;
+  }
+
+  throw lastError ?? new Error(fallbackError);
+}
+
 export async function fetchNeuralTtsAudio(params: {
   text: string;
   voice?: TtsVoiceId;
@@ -146,10 +257,10 @@ export async function fetchNeuralTtsAudio(params: {
   cached: boolean;
 }> {
   const voice = params.voice ?? 'Charon';
-  const cacheKey = `tts:${voice}:${quickHash(params.text)}`;
+  const cacheKey = `tts_v2:${voice}:${quickHash(params.text)}`;
 
-  const localCached = await getCachedAudioClip(cacheKey);
-  if (localCached) {
+  const localCached = await getCachedAudioClip(cacheKey).catch(() => null);
+  if (localCached && localCached.buffer.byteLength > 44) {
     const blob = new Blob([localCached.buffer], { type: localCached.mimeType });
     return {
       arrayBuffer: localCached.buffer,
@@ -159,12 +270,7 @@ export async function fetchNeuralTtsAudio(params: {
     };
   }
 
-  const data = await safeFetchJson<{
-    audioBase64?: string;
-    mimeType?: string;
-    durationSec?: number;
-    error?: string;
-  }>(
+  const audio = await fetchAudioBinaryOrJson(
     '/api/ai/tts',
     {
       text: params.text,
@@ -174,21 +280,19 @@ export async function fetchNeuralTtsAudio(params: {
     'Não foi possível gerar a voz de estúdio agora. Tente novamente em instantes.'
   );
 
-  if (!data.audioBase64) {
-    throw new Error(data.error || 'Falha ao gerar áudio profissional.');
-  }
+  void saveCachedAudioClip(
+    cacheKey,
+    audio.arrayBuffer.slice(0),
+    audio.mimeType,
+    audio.durationSec
+  ).catch(() => undefined);
 
-  const arrayBuffer = base64ToArrayBuffer(data.audioBase64);
-  const mimeType = data.mimeType || 'audio/wav';
-  const durationSec = data.durationSec || 0;
-  await saveCachedAudioClip(cacheKey, arrayBuffer, mimeType, durationSec);
-
-  const blob = new Blob([arrayBuffer], { type: mimeType });
+  const blob = new Blob([audio.arrayBuffer], { type: audio.mimeType });
   return {
-    arrayBuffer,
+    arrayBuffer: audio.arrayBuffer,
     blobUrl: URL.createObjectURL(blob),
-    durationSec,
-    cached: false,
+    durationSec: audio.durationSec,
+    cached: audio.cached,
   };
 }
 
@@ -207,7 +311,9 @@ export async function fetchLessonPodcastScript(params: {
   const cacheKey = `script_v1:${format}:${lesson.id}:${contentSig}`;
 
   if (!forceRegenerate) {
-    const localScript = await getCachedPodcastScript<PodcastEpisodeScript>(cacheKey);
+    const localScript = await getCachedPodcastScript<PodcastEpisodeScript>(cacheKey).catch(
+      () => null
+    );
     if (localScript && Array.isArray(localScript.segments) && localScript.segments.length > 0) {
       return { script: localScript, cached: true };
     }
@@ -247,7 +353,7 @@ export async function fetchLessonPodcastScript(params: {
     throw new Error(data.error || 'Falha ao criar o roteiro do podcast.');
   }
 
-  await saveCachedPodcastScript(cacheKey, data.script);
+  void saveCachedPodcastScript(cacheKey, data.script).catch(() => undefined);
   return { script: data.script, cached: Boolean(data.cached) };
 }
 
@@ -264,12 +370,12 @@ export async function fetchPodcastSegmentAudio(params: {
 }> {
   const caioVoice = params.caioVoice ?? 'Charon';
   const claraVoice = params.claraVoice ?? 'Kore';
-  const cacheKey = `podseg:${params.format}:${caioVoice}:${claraVoice}:${quickHash(
+  const cacheKey = `podseg_v2:${params.format}:${caioVoice}:${claraVoice}:${quickHash(
     JSON.stringify(params.lines)
   )}`;
 
-  const localCached = await getCachedAudioClip(cacheKey);
-  if (localCached) {
+  const localCached = await getCachedAudioClip(cacheKey).catch(() => null);
+  if (localCached && localCached.buffer.byteLength > 44) {
     const blob = new Blob([localCached.buffer], { type: localCached.mimeType });
     return {
       arrayBuffer: localCached.buffer,
@@ -279,12 +385,7 @@ export async function fetchPodcastSegmentAudio(params: {
     };
   }
 
-  const data = await safeFetchJson<{
-    audioBase64?: string;
-    mimeType?: string;
-    durationSec?: number;
-    error?: string;
-  }>(
+  const audio = await fetchAudioBinaryOrJson(
     '/api/ai/podcast/segment-audio',
     {
       format: params.format,
@@ -295,21 +396,19 @@ export async function fetchPodcastSegmentAudio(params: {
     'Não foi possível gravar o áudio deste bloco agora. Tente novamente em alguns segundos.'
   );
 
-  if (!data.audioBase64) {
-    throw new Error(data.error || 'Falha ao gravar o áudio deste bloco do podcast.');
-  }
+  void saveCachedAudioClip(
+    cacheKey,
+    audio.arrayBuffer.slice(0),
+    audio.mimeType,
+    audio.durationSec
+  ).catch(() => undefined);
 
-  const arrayBuffer = base64ToArrayBuffer(data.audioBase64);
-  const mimeType = data.mimeType || 'audio/wav';
-  const durationSec = data.durationSec || 0;
-  await saveCachedAudioClip(cacheKey, arrayBuffer, mimeType, durationSec);
-
-  const blob = new Blob([arrayBuffer], { type: mimeType });
+  const blob = new Blob([audio.arrayBuffer], { type: audio.mimeType });
   return {
-    arrayBuffer,
+    arrayBuffer: audio.arrayBuffer,
     blobUrl: URL.createObjectURL(blob),
-    durationSec,
-    cached: false,
+    durationSec: audio.durationSec,
+    cached: audio.cached,
   };
 }
 

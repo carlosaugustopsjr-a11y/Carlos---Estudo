@@ -260,7 +260,7 @@ export const LessonPodcastStudio: React.FC<{
             ...prev,
             [segIdx]: errEntry,
           }));
-          return null;
+          return errEntry;
         } finally {
           inFlightSegRef.current.delete(flightKey);
         }
@@ -278,7 +278,7 @@ export const LessonPodcastStudio: React.FC<{
     void ensureSegmentAudio(script, 0, format);
   }, [script, format, offlineMode, ensureSegmentAudio]);
 
-  // Background prefetch of remaining segments sequentially
+  // Background prefetch of remaining segments sequentially with a gentle breather
   const prefetchRemainingSegments = useCallback(
     async (
       targetScript: PodcastEpisodeScript,
@@ -291,6 +291,8 @@ export const LessonPodcastStudio: React.FC<{
         const current = segmentMapRef.current[i];
         if (current?.status === 'ready' || current?.status === 'loading') continue;
         await ensureSegmentAudio(targetScript, i, activeFormat);
+        if (runTokenRef.current !== token) return;
+        await new Promise((r) => window.setTimeout(r, 350));
       }
     },
     [ensureSegmentAudio]
@@ -451,6 +453,18 @@ export const LessonPodcastStudio: React.FC<{
       setPauseRemainingSec(0);
 
       musicEngineRef.current?.startBed();
+
+      // If this segment is ALREADY prewarmed in cache, start playback immediately inside the tap gesture!
+      // (Avoids any iOS Safari autoplay delay while still playing a warm overlapping intro chime.)
+      const cachedReady = segmentMapRef.current[segIdx];
+      if (cachedReady?.status === 'ready' && cachedReady.blobUrl) {
+        if (playIntroFirst && segIdx === 0 && musicEnabledRef.current) {
+          void musicEngineRef.current?.playTransition('recall_chime');
+        }
+        void prefetchRemainingSegments(targetScript, segIdx + 1, activeFormat, token);
+        await playLoadedSegmentAudio(targetScript, segIdx, cachedReady.blobUrl, activeFormat, token);
+        return;
+      }
 
       if (playIntroFirst && segIdx === 0 && musicEnabledRef.current) {
         setPhase('jingle');

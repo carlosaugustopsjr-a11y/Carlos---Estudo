@@ -120,13 +120,13 @@ function getAudioGeminiClient(): GoogleGenAI | null {
 
 const VALID_TTS_VOICES = new Set(['Charon', 'Kore', 'Puck', 'Fenrir', 'Zephyr']);
 
-// Bounded LRU audio cache (keeps WAV base64 responses snappy without excessive RAM)
+// Bounded LRU audio cache (keeps raw WAV buffers snappy without base64 bloat)
 const audioResponseCache = new Map<
   string,
-  { audioBase64: string; mimeType: string; durationSec: number; expiresAt: number }
+  { wavBuffer: Buffer; mimeType: string; durationSec: number; expiresAt: number }
 >();
-const MAX_AUDIO_CACHE_ITEMS = 45;
-const AUDIO_CACHE_TTL_MS = 1000 * 60 * 60 * 6; // 6 hours
+const MAX_AUDIO_CACHE_ITEMS = 60;
+const AUDIO_CACHE_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
 
 const AUDIO_DISK_CACHE_DIR = path.resolve(__dirname, 'data', 'audio-cache');
 
@@ -138,7 +138,7 @@ function getDiskAudioPath(key: string): string {
 function getAudioCached(key: string) {
   const entry = audioResponseCache.get(key);
   if (entry) {
-    if (Date.now() <= entry.expiresAt) return entry;
+    if (Date.now() <= entry.expiresAt && entry.wavBuffer.length > 44) return entry;
     audioResponseCache.delete(key);
   }
   // Fall back to persistent disk WAV cache so restarts & multiple devices stay instant
@@ -146,13 +146,14 @@ function getAudioCached(key: string) {
     const filePath = getDiskAudioPath(key);
     if (fs.existsSync(filePath)) {
       const wav = fs.readFileSync(filePath);
+      if (wav.length <= 44) return null;
       const parsed = parseWavBuffer(wav);
       const bytesPerSample = Math.max(1, (parsed.channels * parsed.bitsPerSample) / 8);
       const durationSec = Number(
         (parsed.pcm.length / (parsed.sampleRate * bytesPerSample)).toFixed(2)
       );
       const hydrated = {
-        audioBase64: wav.toString('base64'),
+        wavBuffer: wav,
         mimeType: 'audio/wav',
         durationSec,
         expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
@@ -168,48 +169,154 @@ function getAudioCached(key: string) {
 
 function setAudioCached(
   key: string,
-  val: { audioBase64: string; mimeType: string; durationSec: number },
-  wavBuffer?: Buffer
+  val: { mimeType: string; durationSec: number },
+  wavBuffer: Buffer
 ) {
+  if (!wavBuffer || wavBuffer.length <= 44) return;
   if (audioResponseCache.size >= MAX_AUDIO_CACHE_ITEMS) {
     const oldest = audioResponseCache.keys().next().value;
     if (oldest) audioResponseCache.delete(oldest);
   }
   audioResponseCache.set(key, {
-    ...val,
+    wavBuffer,
+    mimeType: val.mimeType,
+    durationSec: val.durationSec,
     expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
   });
 
-  // Persist WAV on disk (bounded to 120 recent files)
-  if (wavBuffer && wavBuffer.length > 44) {
-    try {
-      fs.mkdirSync(AUDIO_DISK_CACHE_DIR, { recursive: true });
-      const filePath = getDiskAudioPath(key);
-      const tmpPath = `${filePath}.tmp`;
-      fs.writeFileSync(tmpPath, wavBuffer);
-      fs.renameSync(tmpPath, filePath);
+  // Persist WAV on disk (bounded to 160 recent files)
+  try {
+    fs.mkdirSync(AUDIO_DISK_CACHE_DIR, { recursive: true });
+    const filePath = getDiskAudioPath(key);
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, wavBuffer);
+    fs.renameSync(tmpPath, filePath);
 
-      const files = fs
-        .readdirSync(AUDIO_DISK_CACHE_DIR)
-        .filter((f) => f.endsWith('.wav'))
-        .map((f) => {
-          const full = path.join(AUDIO_DISK_CACHE_DIR, f);
-          return { full, mtime: fs.statSync(full).mtimeMs };
-        })
-        .sort((a, b) => a.mtime - b.mtime);
-      if (files.length > 120) {
-        for (const old of files.slice(0, files.length - 100)) {
-          try {
-            fs.unlinkSync(old.full);
-          } catch {
-            // ignore
-          }
+    const files = fs
+      .readdirSync(AUDIO_DISK_CACHE_DIR)
+      .filter((f) => f.endsWith('.wav'))
+      .map((f) => {
+        const full = path.join(AUDIO_DISK_CACHE_DIR, f);
+        return { full, mtime: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => a.mtime - b.mtime);
+    if (files.length > 160) {
+      for (const old of files.slice(0, files.length - 130)) {
+        try {
+          fs.unlinkSync(old.full);
+        } catch {
+          // ignore
         }
       }
-    } catch {
-      // ignore disk write errors
+    }
+  } catch {
+    // ignore disk write errors
+  }
+}
+
+async function runWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+/**
+ * Synthesizes a single Brazilian Portuguese studio voice clip via Gemini 3.8 TTS
+ * with automatic retry and fallback between flash-lite-tts (fast, ~2.8s) and flash-tts.
+ */
+async function synthesizeStudioSpeechClip(
+  audioAi: GoogleGenAI,
+  params: { text: string; voice: string; style: string }
+): Promise<Buffer> {
+  const attempts: Array<{ model: string; waitBeforeMs: number }> = [
+    { model: 'gemini-3.8-flash-lite-tts', waitBeforeMs: 0 },
+    { model: 'gemini-3.8-flash-lite-tts', waitBeforeMs: 450 },
+    { model: 'gemini-3.8-flash-tts', waitBeforeMs: 350 },
+  ];
+
+  let lastErr: unknown = null;
+  for (const attempt of attempts) {
+    if (attempt.waitBeforeMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, attempt.waitBeforeMs));
+    }
+    try {
+      const interaction = await audioAi.interactions.create({
+        model: attempt.model,
+        input: [
+          {
+            type: 'text',
+            text: params.text,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: params.style,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'pt-BR',
+              voice: params.voice,
+            },
+          ],
+        } as Record<string, unknown>,
+        store: false,
+      } as Parameters<typeof audioAi.interactions.create>[0]);
+
+      const audio =
+        interaction && 'output_audio' in interaction ? interaction.output_audio : undefined;
+      if (audio?.data) {
+        const buf = Buffer.from(audio.data, 'base64');
+        if (buf.length > 44) {
+          return buf;
+        }
+      }
+      lastErr = new Error(`Modelo ${attempt.model} retornou áudio vazio.`);
+    } catch (err) {
+      lastErr = err;
     }
   }
+  throw lastErr instanceof Error ? lastErr : new Error('Falha ao sintetizar áudio de estúdio.');
+}
+
+function sendAudioWavOrJson(
+  req: express.Request,
+  res: express.Response,
+  payload: { wavBuffer: Buffer; durationSec: number; cached: boolean }
+) {
+  const wantsBinary =
+    String(req.headers.accept || '').includes('audio/wav') || req.query.binary === '1';
+
+  if (wantsBinary) {
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Content-Length', String(payload.wavBuffer.length));
+    res.setHeader('X-Audio-Duration', String(payload.durationSec));
+    res.setHeader('X-Audio-Cached', payload.cached ? '1' : '0');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.send(payload.wavBuffer);
+    return;
+  }
+
+  res.json({
+    audioBase64: payload.wavBuffer.toString('base64'),
+    mimeType: 'audio/wav',
+    durationSec: payload.durationSec,
+    cached: payload.cached,
+  });
 }
 
 /**
@@ -2637,9 +2744,8 @@ ${trimmedSource}`,
 
     const cached = getAudioCached(cacheKey);
     if (cached) {
-      res.json({
-        audioBase64: cached.audioBase64,
-        mimeType: cached.mimeType,
+      sendAudioWavOrJson(req, res, {
+        wavBuffer: cached.wavBuffer,
         durationSec: cached.durationSec,
         cached: true,
       });
@@ -2662,53 +2768,20 @@ ${trimmedSource}`,
     }
 
     try {
-      const chunks = splitTextIntoSpeechChunks(cleanedText, 1350).slice(0, 12);
-      const wavBuffers: Buffer[] = [];
+      const chunks = splitTextIntoSpeechChunks(cleanedText, 1200).slice(0, 12);
+      const wavBuffers = await runWithConcurrency(chunks, 3, (chunk) =>
+        synthesizeStudioSpeechClip(audioAi, {
+          text: chunk,
+          voice: selectedVoice,
+          style: voiceStyle,
+        })
+      );
 
-      for (const chunk of chunks) {
-        const interaction = await audioAi.interactions.create({
-          model: 'gemini-3.8-flash-lite-tts',
-          input: [
-            {
-              type: 'text',
-              text: chunk,
-              annotations: [
-                {
-                  type: 'speech_metadata',
-                  style: voiceStyle,
-                },
-              ],
-            },
-          ],
-          response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [
-              {
-                language: 'pt-BR',
-                voice: selectedVoice,
-              },
-            ],
-          } as Record<string, unknown>,
-          store: false,
-        } as Parameters<typeof audioAi.interactions.create>[0]);
-
-        const audio =
-          interaction && 'output_audio' in interaction
-            ? interaction.output_audio
-            : undefined;
-        if (!audio?.data) {
-          throw new Error('Modelo TTS não retornou áudio para um dos trechos.');
-        }
-        wavBuffers.push(Buffer.from(audio.data, 'base64'));
-      }
-
-      const { wav, durationSec } = concatWavBuffers(wavBuffers, 260);
-      const audioBase64 = wav.toString('base64');
+      const { wav, durationSec } = concatWavBuffers(wavBuffers, 240);
 
       setAudioCached(
         cacheKey,
         {
-          audioBase64,
           mimeType: 'audio/wav',
           durationSec,
         },
@@ -2718,9 +2791,8 @@ ${trimmedSource}`,
       serverAiRequestsToday += chunks.length;
       serverAiEstimatedTokensToday += Math.ceil(cleanedText.length / 3);
 
-      res.json({
-        audioBase64,
-        mimeType: 'audio/wav',
+      sendAudioWavOrJson(req, res, {
+        wavBuffer: wav,
         durationSec,
         cached: false,
       });
@@ -2983,7 +3055,7 @@ ${trimmedSource}`,
     }
   });
 
-  // Route 3: Synthesize a Podcast Segment with Studio Multi-Speaker / Expressive Voice (gemini-3.8-flash-tts)
+  // Route 3: Fast Parallel Dual-Speaker Studio Podcast Synthesis (gemini-3.8-flash-lite-tts + flash-tts fallback)
   app.post('/api/ai/podcast/segment-audio', async (req, res) => {
     syncServerDailyUsage();
 
@@ -2999,30 +3071,40 @@ ${trimmedSource}`,
     const selectedClaraVoice =
       typeof claraVoice === 'string' && VALID_TTS_VOICES.has(claraVoice) ? claraVoice : 'Kore';
 
-    const cleanedLines = (lines as Array<{ speaker?: string; text?: string; style?: string }>)
-      .map((line) => ({
-        speaker: line.speaker === 'Clara' && podcastFormat === 'dupla' ? 'Clara' : 'Caio',
-        text: cleanTextForSpeech(String(line.text || ''), true),
-        style: typeof line.style === 'string' ? line.style.trim().slice(0, 160) : '',
-      }))
-      .filter((l) => l.text.length > 0)
-      .slice(0, 14);
+    // Clean lines (strip <breath>/markup cleanly) and keep each turn compact for fast ~3s parallel generation
+    const cleanedTurns: Array<{ speaker: 'Caio' | 'Clara'; text: string; style: string }> = [];
+    for (const rawLine of (lines as Array<{ speaker?: string; text?: string; style?: string }>).slice(0, 14)) {
+      const speaker: 'Caio' | 'Clara' =
+        rawLine.speaker === 'Clara' && podcastFormat === 'dupla' ? 'Clara' : 'Caio';
+      const cleanedText = cleanTextForSpeech(String(rawLine.text || ''), false);
+      if (!cleanedText) continue;
+      const style =
+        typeof rawLine.style === 'string' && rawLine.style.trim().length > 0
+          ? rawLine.style.trim().slice(0, 160)
+          : speaker === 'Caio'
+          ? 'Professor brasileiro carismático de podcast em estúdio, voz masculina quente, dicção impecável e ritmo didático envolvente'
+          : 'Apresentadora brasileira curiosa e articulada de podcast em estúdio, voz feminina natural, calorosa e expressiva';
 
-    if (cleanedLines.length === 0) {
+      const subChunks = splitTextIntoSpeechChunks(cleanedText, 950).slice(0, 3);
+      for (const chunk of subChunks) {
+        cleanedTurns.push({ speaker, text: chunk, style });
+      }
+    }
+
+    if (cleanedTurns.length === 0) {
       res.status(400).json({ error: 'Nenhuma fala válida neste bloco.' });
       return;
     }
 
-    const cacheKey = `pod_seg_v1:${podcastFormat}:${selectedCaioVoice}:${selectedClaraVoice}:${crypto
+    const cacheKey = `pod_seg_v2:${podcastFormat}:${selectedCaioVoice}:${selectedClaraVoice}:${crypto
       .createHash('sha256')
-      .update(JSON.stringify(cleanedLines))
+      .update(JSON.stringify(cleanedTurns))
       .digest('hex')}`;
 
     const cached = getAudioCached(cacheKey);
     if (cached) {
-      res.json({
-        audioBase64: cached.audioBase64,
-        mimeType: cached.mimeType,
+      sendAudioWavOrJson(req, res, {
+        wavBuffer: cached.wavBuffer,
         durationSec: cached.durationSec,
         cached: true,
       });
@@ -3045,139 +3127,34 @@ ${trimmedSource}`,
     }
 
     try {
-      // Group lines into batches <= 1,650 chars so multi-speaker TTS always stays fast & crisp
-      const batches: Array<typeof cleanedLines> = [];
-      let currentBatch: typeof cleanedLines = [];
-      let currentLen = 0;
+      // Synthesize speaker turns in parallel (3 concurrent) for ~3-5s studio response times!
+      const wavBuffers = await runWithConcurrency(cleanedTurns, 3, (turn) =>
+        synthesizeStudioSpeechClip(audioAi, {
+          text: turn.text,
+          voice: turn.speaker === 'Clara' ? selectedClaraVoice : selectedCaioVoice,
+          style: turn.style,
+        })
+      );
 
-      for (const line of cleanedLines) {
-        if (currentLen + line.text.length > 1650 && currentBatch.length > 0) {
-          batches.push(currentBatch);
-          currentBatch = [line];
-          currentLen = line.text.length;
-        } else {
-          currentBatch.push(line);
-          currentLen += line.text.length;
-        }
-      }
-      if (currentBatch.length > 0) batches.push(currentBatch);
-
-      const wavBuffers: Buffer[] = [];
-      const hasBothSpeakers =
-        podcastFormat === 'dupla' &&
-        cleanedLines.some((l) => l.speaker === 'Caio') &&
-        cleanedLines.some((l) => l.speaker === 'Clara');
-
-      for (const batch of batches) {
-        if (hasBothSpeakers) {
-          const inputBlocks = batch.map((line) => ({
-            type: 'text' as const,
-            text: `${line.speaker}: ${line.text}`,
-            annotations: [
-              {
-                type: 'speech_metadata' as const,
-                speaker: line.speaker,
-                style:
-                  line.style ||
-                  (line.speaker === 'Caio'
-                    ? 'Professor brasileiro carismático de podcast, voz masculina firme, acolhedora e didática em português do Brasil'
-                    : 'Apresentadora brasileira curiosa e inteligente de podcast, voz feminina natural, articulada e expressiva em português do Brasil'),
-              },
-            ],
-          }));
-
-          const interaction = await audioAi.interactions.create({
-            model: 'gemini-3.8-flash-tts',
-            input: inputBlocks,
-            response_format: { type: 'audio' },
-            generation_config: {
-              speech_config: {
-                speakers: [
-                  {
-                    speaker: 'Caio',
-                    voice: selectedCaioVoice,
-                    language: 'pt-BR',
-                  },
-                  {
-                    speaker: 'Clara',
-                    voice: selectedClaraVoice,
-                    language: 'pt-BR',
-                  },
-                ],
-              },
-            } as Record<string, unknown>,
-            store: false,
-          } as Parameters<typeof audioAi.interactions.create>[0]);
-
-          const audio =
-            interaction && 'output_audio' in interaction
-              ? interaction.output_audio
-              : undefined;
-          if (!audio?.data) {
-            throw new Error('Modelo TTS de podcast não retornou áudio.');
-          }
-          wavBuffers.push(Buffer.from(audio.data, 'base64'));
-        } else {
-          const combinedText = batch.map((l) => l.text).join(' <breath> ');
-          const interaction = await audioAi.interactions.create({
-            model: 'gemini-3.8-flash-tts',
-            input: [
-              {
-                type: 'text',
-                text: combinedText,
-                annotations: [
-                  {
-                    type: 'speech_metadata',
-                    style:
-                      'Professor brasileiro carismático de podcast educacional em estúdio, voz quente, dicção impecável, ritmo envolvente com pausas naturais',
-                  },
-                ],
-              },
-            ],
-            response_format: { type: 'audio' },
-            generation_config: {
-              speech_config: [
-                {
-                  language: 'pt-BR',
-                  voice: selectedCaioVoice,
-                },
-              ],
-            } as Record<string, unknown>,
-            store: false,
-          } as Parameters<typeof audioAi.interactions.create>[0]);
-
-          const audio =
-            interaction && 'output_audio' in interaction
-              ? interaction.output_audio
-              : undefined;
-          if (!audio?.data) {
-            throw new Error('Modelo TTS de podcast solo não retornou áudio.');
-          }
-          wavBuffers.push(Buffer.from(audio.data, 'base64'));
-        }
-      }
-
-      const { wav, durationSec } = concatWavBuffers(wavBuffers, 180);
-      const audioBase64 = wav.toString('base64');
+      // Stitch turns seamlessly with a crisp 160ms conversational pause between speakers
+      const { wav, durationSec } = concatWavBuffers(wavBuffers, 160);
 
       setAudioCached(
         cacheKey,
         {
-          audioBase64,
           mimeType: 'audio/wav',
           durationSec,
         },
         wav
       );
 
-      serverAiRequestsToday += batches.length;
+      serverAiRequestsToday += cleanedTurns.length;
       serverAiEstimatedTokensToday += Math.ceil(
-        cleanedLines.reduce((acc, l) => acc + l.text.length, 0) / 3
+        cleanedTurns.reduce((acc, l) => acc + l.text.length, 0) / 3
       );
 
-      res.json({
-        audioBase64,
-        mimeType: 'audio/wav',
+      sendAudioWavOrJson(req, res, {
+        wavBuffer: wav,
         durationSec,
         cached: false,
       });
