@@ -195,7 +195,7 @@ export const PomegranateBonsaiPomodoro: React.FC<PomegranateBonsaiPomodoroProps>
   const svgSizeClass = isHero
     ? 'w-56 h-56 sm:w-64 sm:h-64'
     : isFloating
-    ? 'w-20 h-20 sm:w-24 sm:h-24'
+    ? 'w-16 h-16 sm:w-20 sm:h-20 lg:w-24 lg:h-24'
     : 'w-11 h-11';
   const burstScale = isHero ? 2.1 : isFloating ? 1.45 : 1;
 
@@ -210,7 +210,7 @@ export const PomegranateBonsaiPomodoro: React.FC<PomegranateBonsaiPomodoroProps>
     <div
       className={
         isFloating
-          ? 'fixed bottom-36 lg:bottom-24 right-4 lg:right-6 z-40 inline-flex items-center'
+          ? 'fixed bottom-[calc(7.8rem+env(safe-area-inset-bottom))] lg:bottom-24 right-3 sm:right-4 lg:right-6 z-40 inline-flex items-center'
           : 'relative inline-flex items-center'
       }
       onMouseEnter={() => setHovered(true)}

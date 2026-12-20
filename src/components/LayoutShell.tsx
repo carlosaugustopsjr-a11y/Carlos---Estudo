@@ -243,7 +243,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             className="fixed inset-0 bg-black/40"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <div className="relative w-72 max-w-[85vw] bg-white dark:bg-[#1A1C28] h-full flex flex-col border-r border-[#E5E7F0] dark:border-[#2C3044] z-10">
+          <div className="relative w-72 max-w-[85vw] bg-white dark:bg-[#1A1C28] h-full flex flex-col border-r border-[#E5E7F0] dark:border-[#2C3044] z-10 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
             <div className="h-14 px-4 flex items-center justify-between border-b border-[#E5E7F0] dark:border-[#2C3044]">
               <span className="font-semibold text-sm">Câmara Quest 2027</span>
               <button
@@ -286,28 +286,28 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Clean Contextual Top Bar */}
-        <header className="h-14 lg:h-16 px-4 lg:px-8 border-b border-[#E5E7F0] dark:border-[#2C3044] bg-white/95 dark:bg-[#1A1C28]/95 backdrop-blur-sm sticky top-0 z-30 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+        {/* Clean Contextual Top Bar (iPhone 17 Pro Max Dynamic Island safe) */}
+        <header className="min-h-14 lg:h-16 pt-[env(safe-area-inset-top)] px-3 sm:px-4 lg:px-8 border-b border-[#E5E7F0] dark:border-[#2C3044] bg-white/95 dark:bg-[#1A1C28]/95 backdrop-blur-sm sticky top-0 z-30 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             {!isDistractionFree && (
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
                 aria-label="Abrir navegação"
-                className="lg:hidden w-9 h-9 rounded-lg flex items-center justify-center text-[#252638] dark:text-[#F1F2F8] hover:bg-[#F3F4F9] dark:hover:bg-[#222536]"
+                className="lg:hidden w-10 h-10 -ml-1 rounded-xl flex items-center justify-center text-[#252638] dark:text-[#F1F2F8] hover:bg-[#F3F4F9] dark:hover:bg-[#222536] shrink-0"
               >
                 <Menu className="w-5 h-5" />
               </button>
             )}
             <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="font-semibold text-[#252638] dark:text-[#F1F2F8] truncate">
+              <span className="font-semibold text-[#252638] dark:text-[#F1F2F8] truncate max-w-[125px] sm:max-w-none">
                 {currentNav.label}
               </span>
             </div>
           </div>
 
           {/* Right Functional Controls: Distraction-Free Focus + Tools (hidden in focus mode) + Theme */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {/* Distraction-Free Focus Toggle directly in fixed header */}
             <button
               type="button"
@@ -318,7 +318,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                   ? 'Sair do modo sem distrações e mostrar menus novamente'
                   : 'Ocultar menus e botões extras para deixar na tela apenas o que você está estudando'
               }
-              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center justify-center gap-1.5 h-9 px-2.5 sm:px-3 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
                 isDistractionFree
                   ? 'bg-[#9674C4] border-[#9674C4] text-white hover:bg-[#815EB2]'
                   : 'bg-white dark:bg-[#1A1C28] border-[#E5E7F0] dark:border-[#2C3044] text-[#4F5A70] dark:text-[#B9C5DA] hover:border-[#9674C4] hover:text-[#252638] dark:hover:text-[#F1F2F8]'
@@ -339,7 +339,9 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
 
             {!isDistractionFree && (
               <>
-                <PWAInstallButton />
+                <div className="hidden sm:block">
+                  <PWAInstallButton />
+                </div>
 
                 {/* Header Offline Mode Toggle Button */}
                 <button
@@ -351,7 +353,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                       ? `Modo offline ativo (${offlinePacksCount} disciplina(s) baixada(s)). Clique para voltar online e sincronizar em segundo plano.`
                       : `Alternar para o Modo offline (${offlinePacksCount} disciplina(s) baixada(s) no aparelho)`
                   }
-                  className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+                  className={`inline-flex items-center justify-center gap-1.5 h-9 px-2.5 sm:px-3 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
                     offlineMode
                       ? 'bg-[#F5E8BB] dark:bg-[#332B19] border-[#DFC67A] dark:border-[#5D4D28] text-[#5B4716] dark:text-[#F0D890]'
                       : 'bg-white dark:bg-[#1A1C28] border-[#E5E7F0] dark:border-[#2C3044] text-[#4F5A70] dark:text-[#B9C5DA] hover:border-[#9674C4] hover:text-[#252638] dark:hover:text-[#F1F2F8]'
@@ -362,11 +364,11 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                   ) : (
                     <CloudOff className="w-3.5 h-3.5 shrink-0" />
                   )}
-                  <span className="hidden xs:inline sm:inline">
+                  <span className="hidden sm:inline">
                     {offlineMode ? 'Modo offline' : 'Usar offline'}
                   </span>
                   {offlinePacksCount > 0 && (
-                    <span className="font-mono text-[10px] tabular-nums opacity-80">
+                    <span className="hidden sm:inline font-mono text-[10px] tabular-nums opacity-80">
                       ({offlinePacksCount})
                     </span>
                   )}
@@ -395,7 +397,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                   ? 'Ativar modo escuro'
                   : 'Ativar modo claro'
               }
-              className="w-9 h-9 rounded-xl border border-[#E5E7F0] dark:border-[#2C3044] bg-white dark:bg-[#1A1C28] flex items-center justify-center text-[#697386] dark:text-[#A1A8BD] hover:text-[#252638] dark:hover:text-[#F1F2F8] transition-colors"
+              className="w-9 h-9 rounded-xl border border-[#E5E7F0] dark:border-[#2C3044] bg-white dark:bg-[#1A1C28] flex items-center justify-center text-[#697386] dark:text-[#A1A8BD] hover:text-[#252638] dark:hover:text-[#F1F2F8] transition-colors shrink-0"
             >
               {state.settings.theme === 'light' ? (
                 <Moon className="w-4 h-4" />
@@ -407,16 +409,16 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
         </header>
 
         {/* Main Scrollable Viewport */}
-        <main className="flex-1 w-full max-w-[1220px] mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-12">
+        <main className="flex-1 w-full max-w-[1220px] mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 pb-[calc(7.5rem+env(safe-area-inset-bottom))] lg:pb-12">
           {children}
         </main>
       </div>
 
-      {/* Compact Mobile Bottom Navigation (stays compact <= 58px) */}
+      {/* Compact Mobile Bottom Navigation (iPhone 17 Pro Max Home Indicator safe) */}
       {!isDistractionFree && (
         <nav
           aria-label="Navegação rápida móvel"
-          className="lg:hidden fixed bottom-0 inset-x-0 h-14 bg-white/95 dark:bg-[#1A1C28]/95 backdrop-blur-sm border-t border-[#E5E7F0] dark:border-[#2C3044] z-30 flex items-center justify-around px-1"
+          className="lg:hidden fixed bottom-0 inset-x-0 pb-[env(safe-area-inset-bottom)] bg-white/95 dark:bg-[#1A1C28]/95 backdrop-blur-md border-t border-[#E5E7F0] dark:border-[#2C3044] z-30 flex items-center justify-around px-1 pt-1"
         >
           {MOBILE_PRIMARY_TABS.map((id) => {
             const item = NAV_ITEMS.find((n) => n.id === id)!;
@@ -427,14 +429,14 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                 key={id}
                 type="button"
                 onClick={() => handleNavClick(id)}
-                className={`flex flex-col items-center justify-center gap-0.5 px-2 py-1 rounded-lg min-w-[56px] ${
+                className={`flex flex-col items-center justify-center gap-0.5 px-2 py-1.5 rounded-xl min-w-[60px] min-h-[48px] transition-colors ${
                   active
                     ? 'text-[#7B58AD] dark:text-[#C5AEED]'
                     : 'text-[#697386] dark:text-[#A1A8BD]'
                 }`}
               >
-                <Icon className="w-4 h-4" />
-                <span className="text-[10px] font-medium truncate max-w-[64px]">
+                <Icon className="w-5 h-5" />
+                <span className="text-[11px] font-medium truncate max-w-[68px]">
                   {item.label.split(' ')[0]}
                 </span>
               </button>
@@ -446,7 +448,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
       {/* Toast Notifications */}
       <div
         aria-live="polite"
-        className="fixed bottom-16 lg:bottom-6 left-4 right-4 sm:left-auto sm:right-20 z-50 flex flex-col gap-2 pointer-events-none max-w-sm"
+        className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] lg:bottom-6 left-3 right-3 sm:left-auto sm:right-20 z-50 flex flex-col gap-2 pointer-events-none max-w-sm"
       >
         {toasts.map((toast) => {
           const toneStyle =

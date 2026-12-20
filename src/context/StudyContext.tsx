@@ -82,11 +82,17 @@ import {
   connectGoogleDrive,
   disconnectGoogleDrive,
   getDriveAccessToken,
-  getFirebaseIdToken,
   initDriveAuth,
   trySilentDriveTokenRefresh,
   type DriveAuthUser,
 } from '../utils/googleDriveAuth';
+import {
+  createEmptyFirestoreSyncHashes,
+  loadFullStateFromFirestore,
+  saveStudyStateToFirestore,
+  subscribeToFirestoreUpdates,
+  type FirestoreSyncHashes,
+} from '../utils/firestoreCloudSync';
 import { launchSubtleConfetti, playFeedbackSound } from '../utils/sound';
 import {
   clearDriveCloudCacheIds,
@@ -737,7 +743,10 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const isFirstCloudRenderRef = useRef<boolean>(true);
   // Anti-wipe gate: NEVER push local state to cloud until initial remote pull+merge completes!
   const cloudHydratedRef = useRef<boolean>(false);
-  const serverHydratedRef = useRef<boolean>(false);
+  const firestoreHydratedUidRef = useRef<string | null>(null);
+  const firestoreHashesRef = useRef<FirestoreSyncHashes>(createEmptyFirestoreSyncHashes());
+  const firestoreSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const [firestoreLiveReady, setFirestoreLiveReady] = useState<boolean>(false);
   const [rewritingLessonProgress, setRewritingLessonProgress] = useState<{
     lessonId: string;
     completed: number;
@@ -787,107 +796,119 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
   }, [state]);
 
-  // Helper: mirror current StudyAppState to our authenticated server-side cloud store (/api/cloud-state)
-  const pushStateToServerCloud = useCallback(
-    async (snapshot: StudyAppState, options?: { keepalive?: boolean }): Promise<string | null> => {
-      try {
-        const idToken = await getFirebaseIdToken();
-        if (!idToken) return null;
-        const jsonBody = JSON.stringify({ state: snapshot });
-        const bodyBytes = new TextEncoder().encode(jsonBody).byteLength;
-        const resp = await fetch('/api/cloud-state', {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${idToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: jsonBody,
-          keepalive: Boolean(options?.keepalive && bodyBytes <= 58_000),
-        });
-        if (!resp.ok) return null;
-        const data = (await resp.json().catch(() => ({}))) as { savedAt?: string };
-        return data.savedAt ?? new Date().toISOString();
-      } catch {
-        return null;
-      }
+  // Helper: serialize incremental writes to Firebase Firestore (writes ONLY changed sections/lessons!)
+  const pushStateToFirestoreCloud = useCallback(
+    async (
+      snapshot: StudyAppState,
+      overrideUser?: { uid: string; email?: string | null }
+    ): Promise<string | null> => {
+      const uid = overrideUser?.uid ?? driveUser?.uid;
+      const email = overrideUser?.email ?? driveUser?.email ?? AUTHORIZED_USER_EMAIL;
+      if (!uid) return null;
+
+      let resultSavedAt: string | null = null;
+      const runSave = async () => {
+        const res = await saveStudyStateToFirestore(
+          uid,
+          email,
+          snapshot,
+          firestoreHashesRef.current
+        );
+        firestoreHashesRef.current = res.hashes;
+        if (res.hashes.profileExists) {
+          setFirestoreLiveReady(true);
+        }
+        resultSavedAt = res.savedAt;
+      };
+
+      const queued = firestoreSaveQueueRef.current.then(runSave, runSave);
+      firestoreSaveQueueRef.current = queued.catch(() => undefined);
+      await queued;
+      return resultSavedAt;
     },
-    []
+    [driveUser?.uid, driveUser?.email]
   );
 
-  // Instant cross-device restore via Firebase-authenticated server store (/api/cloud-state):
-  // Runs immediately on ANY device (iMac, MacBook, iPhone, iPad) the moment Firebase Auth confirms
-  // Carlos — restoring all lessons, rewritten texts, progress, Aula Inaugural & highlights in <100ms
-  // WITHOUT needing a Drive OAuth popup or re-syncing PDFs!
+  // Instant unified cross-device restore via Firebase Firestore:
+  // Runs immediately on ANY device (MacBook, iMac, iPhone 17 Pro Max, iPad) the moment Firebase Auth
+  // confirms Carlos — restoring 100% of prepared lessons, Prof. Caio Mendes didactic texts, Biblioteca
+  // catalog, Aula Inaugural, highlights, flashcards, XP & calendar WITHOUT re-syncing Drive PDFs!
   useEffect(() => {
-    if (!isSessionAuthorized || offlineMode || serverHydratedRef.current) return;
-    serverHydratedRef.current = true;
+    const uid = driveUser?.uid;
+    if (!isSessionAuthorized || !uid || offlineMode || firestoreHydratedUidRef.current === uid) {
+      return;
+    }
+    firestoreHydratedUidRef.current = uid;
     let cancelled = false;
 
     void (async () => {
       setCloudSyncStatus('syncing');
       try {
-        const idToken = await getFirebaseIdToken();
-        if (!idToken || cancelled) {
-          cloudHydratedRef.current = true;
-          return;
+        const remote = await loadFullStateFromFirestore(uid);
+        if (cancelled) return;
+
+        firestoreHashesRef.current = remote.hashes;
+        if (remote.hashes.profileExists) {
+          setFirestoreLiveReady(true);
         }
-        const resp = await fetch('/api/cloud-state', {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${idToken}` },
-          cache: 'no-store',
-        });
-        if (resp.ok && !cancelled) {
-          const payload = (await resp.json().catch(() => null)) as {
-            found?: boolean;
-            state?: StudyAppState | null;
-            savedAt?: string | null;
-          } | null;
 
-          if (payload?.found && payload.state) {
-            const localSnapshot = latestStateRef.current;
-            const { merged: rawMerged, shouldPushMergedBack: localAhead } =
-              mergeCloudAndLocalState(localSnapshot, payload.state);
-            const merged = ensureDec18ProtectedAndUnlocked(rawMerged);
-            const finalMerged: StudyAppState = {
-              ...merged,
-              settings: {
-                ...merged.settings,
-                driveAuthorized: true,
-                driveAutoSyncOnOpen: true,
-                driveCloudCacheEnabled: true,
-                offlineMode: false,
-                freeLessonAccess: true,
-              },
-              offlineSubjectPacks: localSnapshot.offlineSubjectPacks ?? {},
-            };
+        if (remote.found && remote.state) {
+          const localSnapshot = latestStateRef.current;
+          const { merged: rawMerged, shouldPushMergedBack: localAhead } =
+            mergeCloudAndLocalState(localSnapshot, remote.state);
+          const merged = ensureDec18ProtectedAndUnlocked(rawMerged);
+          const finalMerged: StudyAppState = {
+            ...merged,
+            settings: {
+              ...merged.settings,
+              driveAuthorized: true,
+              driveAutoSyncOnOpen: true,
+              driveCloudCacheEnabled: true,
+              offlineMode: false,
+              freeLessonAccess: true,
+              driveConnectedEmail: driveUser.email ?? merged.settings.driveConnectedEmail,
+            },
+            offlineSubjectPacks: localSnapshot.offlineSubjectPacks ?? {},
+          };
 
-            if (!localAhead) {
-              skipNextCloudPushRef.current = true;
-            }
-            setState(finalMerged);
-            if (localAhead) {
-              const savedAt = await pushStateToServerCloud(finalMerged);
-              if (savedAt && !cancelled) setLastCloudSyncAt(savedAt);
-            } else if (!cancelled) {
-              setLastCloudSyncAt(payload.savedAt ?? new Date().toISOString());
-            }
-          } else {
-            // First ever server save: seed from current state only if it has meaningful data
-            const snap = latestStateRef.current;
-            const hasMeaningfulData =
-              snap.xp > 0 ||
-              snap.lessons.some((l) => l.origin !== 'demonstracao') ||
-              (snap.inauguralLesson?.completedChapterIds?.length ?? 0) > 0 ||
-              (snap.pdfAnnotations?.length ?? 0) > 0;
-            if (hasMeaningfulData) {
-              const savedAt = await pushStateToServerCloud(snap);
-              if (savedAt && !cancelled) setLastCloudSyncAt(savedAt);
-            }
+          if (!localAhead) {
+            skipNextCloudPushRef.current = true;
           }
-          if (!cancelled) setCloudSyncStatus('synced');
+          cloudHydratedRef.current = true;
+          setState(finalMerged);
+
+          if (localAhead) {
+            const savedAt = await pushStateToFirestoreCloud(finalMerged, {
+              uid,
+              email: driveUser.email,
+            });
+            if (savedAt && !cancelled) setLastCloudSyncAt(savedAt);
+          } else if (!cancelled) {
+            setLastCloudSyncAt(remote.savedAt ?? new Date().toISOString());
+          }
+        } else {
+          // Brand-new Firestore database: seed immediately if this device already has real lessons/progress
+          cloudHydratedRef.current = true;
+          const snap = latestStateRef.current;
+          const hasMeaningfulData =
+            snap.xp > 0 ||
+            snap.lessons.some((l) => l.origin !== 'demonstracao') ||
+            snap.libraryDocuments.length > 0 ||
+            (snap.inauguralLesson?.completedChapterIds?.length ?? 0) > 0 ||
+            (snap.pdfAnnotations?.length ?? 0) > 0;
+          if (hasMeaningfulData) {
+            const savedAt = await pushStateToFirestoreCloud(snap, {
+              uid,
+              email: driveUser.email,
+            });
+            if (savedAt && !cancelled) setLastCloudSyncAt(savedAt);
+          }
         }
-      } catch {
-        // Non-fatal: Google Drive cloud sync still runs in parallel
+
+        if (!cancelled) setCloudSyncStatus('synced');
+      } catch (err) {
+        console.error('Erro ao hidratar estado unificado do Firestore:', err);
+        if (!cancelled) setCloudSyncStatus('error');
       } finally {
         cloudHydratedRef.current = true;
       }
@@ -896,9 +917,53 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return () => {
       cancelled = true;
     };
-  }, [isSessionAuthorized, offlineMode, pushStateToServerCloud]);
+  }, [
+    isSessionAuthorized,
+    driveUser?.uid,
+    driveUser?.email,
+    offlineMode,
+    pushStateToFirestoreCloud,
+  ]);
 
-  // Automatic silent cloud save (800ms debounce) to BOTH Server Cloud & Google Drive —
+  // Live real-time cross-device sync via Firestore onSnapshot (MacBook <-> iMac <-> iPhone <-> iPad)
+  useEffect(() => {
+    const uid = driveUser?.uid;
+    if (!isSessionAuthorized || !firestoreLiveReady || !uid || offlineMode) {
+      return;
+    }
+
+    const unsubscribe = subscribeToFirestoreUpdates(
+      uid,
+      () => firestoreHashesRef.current,
+      (remoteState, updatedHashes, savedAt) => {
+        firestoreHashesRef.current = updatedHashes;
+        const localSnapshot = latestStateRef.current;
+        const { merged: rawMerged } = mergeCloudAndLocalState(localSnapshot, remoteState);
+        const merged = ensureDec18ProtectedAndUnlocked(rawMerged);
+        const finalMerged: StudyAppState = {
+          ...merged,
+          settings: {
+            ...merged.settings,
+            driveAuthorized: true,
+            driveAutoSyncOnOpen: true,
+            driveCloudCacheEnabled: true,
+            offlineMode: false,
+            freeLessonAccess: true,
+            driveConnectedEmail: driveUser.email ?? merged.settings.driveConnectedEmail,
+          },
+          offlineSubjectPacks: localSnapshot.offlineSubjectPacks ?? {},
+        };
+        skipNextCloudPushRef.current = true;
+        setState(finalMerged);
+        setLastCloudSyncAt(savedAt);
+        setCloudSyncStatus('synced');
+      }
+    );
+
+    return unsubscribe;
+  }, [isSessionAuthorized, firestoreLiveReady, driveUser?.uid, driveUser?.email, offlineMode]);
+
+  // Automatic silent incremental cloud save (1.2s debounce) to Firebase Firestore (+ silent Drive mirror when token active) —
   // strictly gated by cloudHydratedRef so a fresh device NEVER overwrites cloud data with an empty state!
   useEffect(() => {
     if (offlineMode) {
@@ -918,7 +983,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
     if (!cloudHydratedRef.current) {
-      // Wait until initial pull & merge from cloud finishes before pushing any edits
+      // Wait until initial pull & merge from Firestore completes before pushing any edits
       return;
     }
 
@@ -935,23 +1000,24 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       let savedAt: string | null = null;
 
-      // 1. Always persist to instant server-side cloud store (zero OAuth popup!)
-      const serverSavedAt = await pushStateToServerCloud(snapshot);
-      if (serverSavedAt) {
-        savedAt = serverSavedAt;
+      // 1. Primary unified cloud database: incremental Firebase Firestore write (only changed docs!)
+      try {
+        const fsSavedAt = await pushStateToFirestoreCloud(snapshot);
+        if (fsSavedAt) {
+          savedAt = fsSavedAt;
+        }
+      } catch (err) {
+        console.error('Falha ao salvar alterações no Firestore:', err);
       }
 
-      // 2. Also mirror silently to Google Drive whenever a Drive token is available
-      let activeToken = getDriveAccessToken();
-      if (!activeToken && driveConnected) {
-        activeToken = await trySilentDriveTokenRefresh();
-      }
+      // 2. Optional silent secondary backup to Google Drive if a token is already in memory
+      const activeToken = getDriveAccessToken();
       if (activeToken) {
         try {
           const saved = await saveStateToDriveCloud(activeToken, snapshot);
-          savedAt = saved.modifiedTime;
+          if (!savedAt) savedAt = saved.modifiedTime;
         } catch (err) {
-          console.warn('Falha na sincronização silenciosa no Google Drive:', err);
+          console.warn('Falha na cópia silenciosa no Google Drive:', err);
         }
       }
 
@@ -962,16 +1028,16 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       } else {
         setCloudSyncStatus('error');
       }
-    }, 800);
+    }, 1200);
 
     return () => {
       if (cloudSyncTimerRef.current) {
         window.clearTimeout(cloudSyncTimerRef.current);
       }
     };
-  }, [state, isSessionAuthorized, driveConnected, offlineMode, pushStateToServerCloud]);
+  }, [state, isSessionAuthorized, driveConnected, offlineMode, pushStateToFirestoreCloud]);
 
-  // Flush any unsaved changes immediately to cloud when switching tabs or closing the page
+  // Flush any unsaved changes immediately to Firestore when switching tabs or closing the page
   useEffect(() => {
     const flushCloudImmediately = () => {
       if (!hasPendingCloudDirtyRef.current || !cloudHydratedRef.current) return;
@@ -981,14 +1047,14 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         window.clearTimeout(cloudSyncTimerRef.current);
         cloudSyncTimerRef.current = null;
       }
-      void pushStateToServerCloud(latestStateRef.current, { keepalive: true });
+      void pushStateToFirestoreCloud(latestStateRef.current).catch(() => {
+        hasPendingCloudDirtyRef.current = true;
+      });
       const activeToken = getDriveAccessToken();
       if (activeToken) {
         void saveStateToDriveCloud(activeToken, latestStateRef.current, {
           keepalive: true,
-        }).catch(() => {
-          hasPendingCloudDirtyRef.current = true;
-        });
+        }).catch(() => undefined);
       }
     };
 
@@ -1004,7 +1070,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       window.removeEventListener('pagehide', flushCloudImmediately);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [pushStateToServerCloud]);
+  }, [pushStateToFirestoreCloud]);
 
   const randomMotivation = useCallback(() => {
     return MOTIVATIONAL_MESSAGES_PT[
@@ -3100,10 +3166,11 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     try {
       const { user, accessToken } = await connectGoogleDrive();
       silentAutoSyncedRef.current = true;
+      firestoreHydratedUidRef.current = user.uid;
       setDriveUser(user);
       setDriveRememberedEmail(user.email);
       setIsSessionAuthorized(true);
-      setDriveConnected(true);
+      setDriveConnected(Boolean(accessToken));
       setState((prev) => ({
         ...prev,
         settings: {
@@ -3115,23 +3182,24 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           driveConnectedEmail: user.email ?? undefined,
         },
       }));
-      pushToast({
-        title: 'Google Drive conectado e sincronização ativa',
-        description: `Conta ${user.email ?? 'Google'} conectada. Sincronizando pasta de estudos e cache na nuvem...`,
-        tone: 'mint',
-      });
 
-      // 1. Lossless additive merge between cloud-saved state in Google Drive and current session
+      // 1. Primary restore from unified Firebase Firestore database (instant across Mac, iMac, iPhone & iPad!)
       setCloudSyncStatus('syncing');
+      let hasPreparedLessonsFromFirestore = false;
+      let mergedSnapshot = latestStateRef.current;
+
       try {
-        const cloudResult = await loadStateFromDriveCloud(accessToken);
-        if (cloudResult.found && cloudResult.state) {
-          const remoteState = cloudResult.state;
-          const localSnapshot = latestStateRef.current;
+        const fsResult = await loadFullStateFromFirestore(user.uid);
+        firestoreHashesRef.current = fsResult.hashes;
+        if (fsResult.hashes.profileExists) {
+          setFirestoreLiveReady(true);
+        }
+
+        if (fsResult.found && fsResult.state) {
           const { merged: rawMerged, shouldPushMergedBack: localAhead } =
-            mergeCloudAndLocalState(localSnapshot, remoteState);
+            mergeCloudAndLocalState(mergedSnapshot, fsResult.state);
           const merged = ensureDec18ProtectedAndUnlocked(rawMerged);
-          const finalMerged: StudyAppState = {
+          mergedSnapshot = {
             ...merged,
             settings: {
               ...merged.settings,
@@ -3142,49 +3210,118 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               freeLessonAccess: true,
               driveConnectedEmail: user.email ?? merged.settings.driveConnectedEmail,
             },
-            offlineSubjectPacks: localSnapshot.offlineSubjectPacks ?? {},
+            offlineSubjectPacks: mergedSnapshot.offlineSubjectPacks ?? {},
           };
-
+          hasPreparedLessonsFromFirestore = mergedSnapshot.lessons.some(
+            (l) => l.origin !== 'demonstracao'
+          );
           if (!localAhead) {
             skipNextCloudPushRef.current = true;
           }
           cloudHydratedRef.current = true;
-          setState(finalMerged);
-          void pushStateToServerCloud(finalMerged);
-
+          setState(mergedSnapshot);
           if (localAhead) {
-            const pushed = await saveStateToDriveCloud(accessToken, finalMerged);
-            hasPendingCloudDirtyRef.current = false;
-            setLastCloudSyncAt(pushed.modifiedTime);
+            const savedAt = await pushStateToFirestoreCloud(mergedSnapshot, {
+              uid: user.uid,
+              email: user.email,
+            });
+            if (savedAt) setLastCloudSyncAt(savedAt);
           } else {
-            setLastCloudSyncAt(cloudResult.modifiedTime ?? new Date().toISOString());
+            setLastCloudSyncAt(fsResult.savedAt ?? new Date().toISOString());
+          }
+        }
+
+        // 2. If Drive token was also granted, seamlessly merge any legacy Drive backup into Firestore
+        if (accessToken) {
+          const driveResult = await loadStateFromDriveCloud(accessToken).catch(() => ({
+            found: false,
+            state: null,
+            modifiedTime: undefined,
+          }));
+
+          if (driveResult.found && driveResult.state) {
+            const { merged: rawMerged, shouldPushMergedBack: localOrFsAhead } =
+              mergeCloudAndLocalState(mergedSnapshot, driveResult.state);
+            const merged = ensureDec18ProtectedAndUnlocked(rawMerged);
+            mergedSnapshot = {
+              ...merged,
+              settings: {
+                ...merged.settings,
+                driveAuthorized: true,
+                driveAutoSyncOnOpen: true,
+                driveCloudCacheEnabled: true,
+                offlineMode: false,
+                freeLessonAccess: true,
+                driveConnectedEmail: user.email ?? merged.settings.driveConnectedEmail,
+              },
+              offlineSubjectPacks: mergedSnapshot.offlineSubjectPacks ?? {},
+            };
+            cloudHydratedRef.current = true;
+            setState(mergedSnapshot);
+            // Always persist merged legacy Drive lessons & progress into Firestore so iPhone/iPad have them immediately!
+            const fsSavedAt = await pushStateToFirestoreCloud(mergedSnapshot, {
+              uid: user.uid,
+              email: user.email,
+            });
+            if (fsSavedAt) setLastCloudSyncAt(fsSavedAt);
+            if (localOrFsAhead) {
+              void saveStateToDriveCloud(accessToken, mergedSnapshot).catch(() => undefined);
+            }
+            hasPreparedLessonsFromFirestore = mergedSnapshot.lessons.some(
+              (l) => l.origin !== 'demonstracao'
+            );
+          } else if (!fsResult.found) {
+            cloudHydratedRef.current = true;
+            const fsSavedAt = await pushStateToFirestoreCloud(mergedSnapshot, {
+              uid: user.uid,
+              email: user.email,
+            });
+            void saveStateToDriveCloud(accessToken, mergedSnapshot).catch(() => undefined);
+            if (fsSavedAt) setLastCloudSyncAt(fsSavedAt);
           }
 
-          pushToast({
-            title: 'Progresso sincronizado na nuvem',
-            description:
-              'Suas aulas, textos reescritos, Aula Inaugural, anotações e histórico foram combinados com segurança.',
-            tone: 'mint',
-          });
-        } else {
-          // No Drive file yet — mark hydrated and mirror current state to Drive + Server Cloud
+          const status = await fetchDriveCloudCacheStatus(accessToken).catch(() => null);
+          if (status) setDriveCloudCacheStats(status);
+        } else if (!fsResult.found) {
           cloudHydratedRef.current = true;
-          const pushed = await saveStateToDriveCloud(accessToken, latestStateRef.current);
-          void pushStateToServerCloud(latestStateRef.current);
-          hasPendingCloudDirtyRef.current = false;
-          setLastCloudSyncAt(pushed.modifiedTime);
+          const hasMeaningfulData =
+            mergedSnapshot.xp > 0 ||
+            mergedSnapshot.lessons.some((l) => l.origin !== 'demonstracao') ||
+            mergedSnapshot.libraryDocuments.length > 0;
+          if (hasMeaningfulData) {
+            const fsSavedAt = await pushStateToFirestoreCloud(mergedSnapshot, {
+              uid: user.uid,
+              email: user.email,
+            });
+            if (fsSavedAt) setLastCloudSyncAt(fsSavedAt);
+          }
         }
-        const status = await fetchDriveCloudCacheStatus(accessToken).catch(() => null);
-        if (status) setDriveCloudCacheStats(status);
+
+        cloudHydratedRef.current = true;
+        hasPendingCloudDirtyRef.current = false;
         setCloudSyncStatus('synced');
-      } catch {
+
+        pushToast({
+          title: 'Conta conectada · Estudos sincronizados',
+          description: hasPreparedLessonsFromFirestore
+            ? 'Todas as suas aulas prontas, textos do Prof. Caio, grifos e progresso já estão carregados.'
+            : 'Sessão conectada na nuvem unificada. Qualquer progresso será sincronizado em tempo real em todos os aparelhos.',
+          tone: 'mint',
+        });
+      } catch (syncErr) {
+        cloudHydratedRef.current = true;
+        console.error('Erro na sincronização inicial da nuvem:', syncErr);
         setCloudSyncStatus('error');
       }
 
-      // 2. Run incremental Drive folder scan once per session upon connection
-      if (!folderScannedThisSessionRef.current) {
+      // 3. Only scan Drive folder silently if Drive token is present AND not yet scanned this session
+      if (accessToken && !folderScannedThisSessionRef.current && !hasPreparedLessonsFromFirestore) {
         folderScannedThisSessionRef.current = true;
         await syncGoogleDriveFolder(accessToken, user.email ?? undefined);
+      } else if (accessToken && !folderScannedThisSessionRef.current) {
+        // Already loaded all prepared lessons from Firestore — check Drive silently in background without blocking!
+        folderScannedThisSessionRef.current = true;
+        void syncGoogleDriveFolder(accessToken, user.email ?? undefined);
       }
     } catch (err) {
       const message =
@@ -3193,16 +3330,17 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           : 'Autorização cancelada ou bloqueada pelo navegador. Permita pop-ups e tente novamente.';
       setDriveAuthError(message);
       pushToast({
-        title: 'Conexão Google Drive não concluída',
-        description: 'Verifique se os pop-ups estão liberados e conceda permissão de leitura e cache no Drive.',
+        title: 'Conexão Google não concluída',
+        description: 'Verifique se os pop-ups estão liberados e tente novamente.',
         tone: 'gold',
       });
     } finally {
       setDriveAuthLoading(false);
     }
-  }, [pushToast, syncGoogleDriveFolder]);
+  }, [pushToast, syncGoogleDriveFolder, pushStateToFirestoreCloud]);
 
-  // Automatic silent background sync once per session when GIS renews the Drive token
+  // Automatic silent background sync once per session when GIS renews the Drive token:
+  // Migrates any legacy Drive backup into Firestore and checks for new Drive PDFs quietly.
   useEffect(() => {
     if (!driveConnected || offlineMode || silentAutoSyncedRef.current) {
       return;
@@ -3214,7 +3352,6 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     let cancelled = false;
 
     void (async () => {
-      setCloudSyncStatus('syncing');
       try {
         const cloudResult = await loadStateFromDriveCloud(token);
         if (!cancelled && cloudResult.found && cloudResult.state) {
@@ -3237,39 +3374,22 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             offlineSubjectPacks: localSnapshot.offlineSubjectPacks ?? {},
           };
 
-          if (!localAhead) {
-            skipNextCloudPushRef.current = true;
-          }
           cloudHydratedRef.current = true;
           setState(finalMerged);
-          void pushStateToServerCloud(finalMerged);
+          const fsSavedAt = await pushStateToFirestoreCloud(finalMerged);
+          if (fsSavedAt && !cancelled) setLastCloudSyncAt(fsSavedAt);
 
           if (localAhead) {
-            const pushed = await saveStateToDriveCloud(token, finalMerged);
-            hasPendingCloudDirtyRef.current = false;
-            if (!cancelled) setLastCloudSyncAt(pushed.modifiedTime);
-          } else if (!cancelled) {
-            setLastCloudSyncAt(cloudResult.modifiedTime ?? new Date().toISOString());
+            void saveStateToDriveCloud(token, finalMerged).catch(() => undefined);
           }
-        } else if (!cancelled) {
-          cloudHydratedRef.current = true;
-          const pushed = await saveStateToDriveCloud(token, latestStateRef.current);
-          void pushStateToServerCloud(latestStateRef.current);
-          hasPendingCloudDirtyRef.current = false;
-          setLastCloudSyncAt(pushed.modifiedTime);
         }
 
         const status = await fetchDriveCloudCacheStatus(token).catch(() => null);
         if (!cancelled && status) {
           setDriveCloudCacheStats(status);
         }
-        if (!cancelled) {
-          setCloudSyncStatus('synced');
-        }
       } catch {
-        if (!cancelled) {
-          setCloudSyncStatus('error');
-        }
+        // Non-fatal: Firestore remains the primary live sync source
       }
 
       if (
@@ -3285,7 +3405,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return () => {
       cancelled = true;
     };
-  }, [driveConnected, driveUser?.email, offlineMode, syncGoogleDriveFolder]);
+  }, [driveConnected, driveUser?.email, offlineMode, syncGoogleDriveFolder, pushStateToFirestoreCloud]);
 
   const disconnectDriveAccount = useCallback(async () => {
     await disconnectGoogleDrive();
@@ -3294,6 +3414,10 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setDriveRememberedEmail(null);
     setIsSessionAuthorized(false);
     setDriveConnected(false);
+    setFirestoreLiveReady(false);
+    firestoreHydratedUidRef.current = null;
+    firestoreHashesRef.current = createEmptyFirestoreSyncHashes();
+    cloudHydratedRef.current = false;
     silentAutoSyncedRef.current = false;
     folderScannedThisSessionRef.current = false;
     setDriveAuthError(null);
@@ -3305,9 +3429,9 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       },
     }));
     pushToast({
-      title: 'Google Drive desconectado',
+      title: 'Conta desconectada',
       description:
-        'Acesso revogado nesta sessão. Seu catálogo, aulas geradas e progresso foram preservados.',
+        'Sessão encerrada neste aparelho. Todos os seus dados seguem salvos no banco de dados na nuvem.',
       tone: 'lavender',
     });
   }, [pushToast]);
@@ -4334,7 +4458,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const chapter = lesson.chapters.find((c) => c.id === chapterId);
       if (!chapter) return false;
 
-      if (!options?.force && (chapter.didacticRewriteVersion ?? 0) >= 1) {
+      if (!options?.force && (chapter.didacticRewriteVersion ?? 0) >= 2) {
         return true;
       }
 
@@ -4343,7 +4467,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ? chapter.rawSourceParagraphs
           : chapter.paragraphs;
       const rawText = sourceParagraphs.join('\n\n').trim();
-      if (rawText.length < 60) {
+      if (rawText.length < 25) {
         return false;
       }
 
@@ -4471,7 +4595,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                       ? c.rawSourceParagraphs
                       : c.paragraphs,
                   paragraphs: rebuiltParagraphs,
-                  didacticRewriteVersion: 1,
+                  didacticRewriteVersion: 2,
                   didacticSummaryLead: rw.summaryLead?.trim() || c.didacticSummaryLead,
                   didacticWatchout: rw.cebraspeWatchout?.trim() || c.didacticWatchout,
                   didacticTakeaways:
@@ -4512,16 +4636,9 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const targetChapters = options?.forceAll
         ? lesson.chapters
-        : lesson.chapters.filter((ch) => (ch.didacticRewriteVersion ?? 0) < 1);
+        : lesson.chapters.filter((ch) => (ch.didacticRewriteVersion ?? 0) < 2);
 
       if (targetChapters.length === 0) {
-        if (!options?.silent) {
-          pushToast({
-            title: 'Esta aula já está 100% reescrita!',
-            description: 'Todos os capítulos já estão em linguagem prática e didática.',
-            tone: 'mint',
-          });
-        }
         return 0;
       }
 
@@ -4538,7 +4655,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       });
 
       try {
-        // Rewrite Chapter 1 first alone so Carlos can start reading fresh prose in ~3 seconds
+        // Rewrite Chapter 1 first alone so Carlos can start reading Prof. Caio's prose in ~2 seconds
         const firstChapter = targetChapters[0];
         const firstOk = await rewriteChapterWithGemini(lessonId, firstChapter.id, {
           silent: true,
@@ -4581,13 +4698,6 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           });
         }
 
-        if (!options?.silent && completedCount > 0) {
-          pushToast({
-            title: 'Aula reescrita em texto didático!',
-            description: `${completedCount} capítulo(s) transformados em leitura prática, ágil e salvos na nuvem.`,
-            tone: 'mint',
-          });
-        }
         return completedCount;
       } finally {
         activeRewriteLessonsRef.current.delete(lessonId);
@@ -4596,8 +4706,74 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         );
       }
     },
-    [pushToast, rewriteChapterWithGemini]
+    [rewriteChapterWithGemini]
   );
+
+  // Automatic silent global queue: rewrites ALL lessons into Prof. Caio Mendes didactic prose
+  // automatically (prioritizing the currently open lesson first, then every remaining lesson).
+  const globalRewriteQueueRunningRef = useRef<boolean>(false);
+  const attemptedAutoLessonsRef = useRef<Set<string>>(new Set());
+  const mountedForRewriteRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    mountedForRewriteRef.current = true;
+    return () => {
+      mountedForRewriteRef.current = false;
+    };
+  }, []);
+
+  const pendingAutoRewriteLessonIdsKey = state.lessons
+    .filter(
+      (l) =>
+        l.hasContent &&
+        l.chapters.length > 0 &&
+        l.chapters.some((ch) => (ch.didacticRewriteVersion ?? 0) < 2)
+    )
+    .map((l) => l.id)
+    .join(',');
+
+  useEffect(() => {
+    if (!isSessionAuthorized || offlineMode) return;
+    if (globalRewriteQueueRunningRef.current) return;
+    if (!pendingAutoRewriteLessonIdsKey) return;
+
+    const candidateLessons = latestStateRef.current.lessons.filter(
+      (l) =>
+        l.hasContent &&
+        l.chapters.length > 0 &&
+        !attemptedAutoLessonsRef.current.has(l.id) &&
+        l.chapters.some((ch) => (ch.didacticRewriteVersion ?? 0) < 2)
+    );
+    if (candidateLessons.length === 0) return;
+
+    // Prioritize the active lesson first so Carlos reads Prof. Caio's version right away
+    const activeId = latestStateRef.current.activeLessonId;
+    candidateLessons.sort((a, b) => {
+      if (a.id === activeId) return -1;
+      if (b.id === activeId) return 1;
+      return 0;
+    });
+
+    globalRewriteQueueRunningRef.current = true;
+
+    void (async () => {
+      try {
+        for (const lesson of candidateLessons) {
+          if (!mountedForRewriteRef.current || latestStateRef.current.settings.offlineMode) break;
+          attemptedAutoLessonsRef.current.add(lesson.id);
+          await rewriteLessonWithGemini(lesson.id, { silent: true });
+        }
+      } finally {
+        globalRewriteQueueRunningRef.current = false;
+      }
+    })();
+  }, [
+    isSessionAuthorized,
+    offlineMode,
+    state.activeLessonId,
+    pendingAutoRewriteLessonIdsKey,
+    rewriteLessonWithGemini,
+  ]);
 
   const cancelBatchExtractAll = useCallback(() => {
     batchCancelRef.current = true;
@@ -5612,36 +5788,40 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (state.settings.offlineMode) {
       pushToast({
         title: 'Modo offline ativo',
-        description: 'Desative o Modo offline no cabeçalho para sincronizar com o Google Drive.',
+        description: 'Desative o Modo offline no cabeçalho para sincronizar com a nuvem.',
         tone: 'gold',
       });
       return;
     }
-    let token = getDriveAccessToken();
-    if (!token) {
-      token = await trySilentDriveTokenRefresh();
-    }
-    if (!token) {
-      await connectDriveAccount();
-      return;
-    }
     setCloudSyncStatus('syncing');
     try {
-      const saved = await saveStateToDriveCloud(token, state);
-      setLastCloudSyncAt(saved.modifiedTime);
+      const fsSavedAt = await pushStateToFirestoreCloud(state);
+      let token = getDriveAccessToken();
+      if (!token) {
+        token = await trySilentDriveTokenRefresh();
+      }
+      if (token) {
+        const saved = await saveStateToDriveCloud(token, state).catch(() => null);
+        setLastCloudSyncAt(fsSavedAt ?? saved?.modifiedTime ?? new Date().toISOString());
+        await syncGoogleDriveFolder(token);
+        await refreshCacheStats();
+      } else if (fsSavedAt) {
+        setLastCloudSyncAt(fsSavedAt);
+      } else {
+        await connectDriveAccount();
+        return;
+      }
       setCloudSyncStatus('synced');
-      await syncGoogleDriveFolder(token);
-      await refreshCacheStats();
       pushToast({
-        title: 'Sincronizado com o Google Drive',
-        description: 'Progresso, anotações e pasta de materiais atualizados na nuvem.',
+        title: 'Sincronizado na nuvem unificada',
+        description: 'Aulas, textos do Prof. Caio, grifos e progresso atualizados para todos os aparelhos.',
         tone: 'mint',
       });
     } catch (err) {
       setCloudSyncStatus('error');
       pushToast({
-        title: 'Falha ao sincronizar com o Drive',
-        description: err instanceof Error ? err.message : 'Tente sincronizar sua conta Google Drive novamente.',
+        title: 'Falha ao sincronizar com a nuvem',
+        description: err instanceof Error ? err.message : 'Tente sincronizar novamente em instantes.',
         tone: 'pink',
       });
     }
@@ -5651,6 +5831,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     syncGoogleDriveFolder,
     refreshCacheStats,
     pushToast,
+    pushStateToFirestoreCloud,
   ]);
 
   const toggleOfflineMode = useCallback(async () => {
@@ -5674,52 +5855,53 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         tone: 'gold',
       });
     } else {
-      setState((prev) => ({
-        ...prev,
+      const onlineSnapshot: StudyAppState = {
+        ...state,
         settings: {
-          ...prev.settings,
+          ...state.settings,
           offlineMode: false,
           driveAutoSyncOnOpen: true,
         },
-      }));
-      let token = getDriveAccessToken();
-      if (!token) {
-        token = await trySilentDriveTokenRefresh();
-      }
-      if (token) {
-        setCloudSyncStatus('syncing');
-        try {
-          const saved = await saveStateToDriveCloud(token, {
-            ...state,
-            settings: { ...state.settings, offlineMode: false },
-          });
-          setLastCloudSyncAt(saved.modifiedTime);
-          setCloudSyncStatus('synced');
+      };
+      setState(onlineSnapshot);
+      setCloudSyncStatus('syncing');
+      try {
+        const fsSavedAt = await pushStateToFirestoreCloud(onlineSnapshot);
+        let token = getDriveAccessToken();
+        if (!token) {
+          token = await trySilentDriveTokenRefresh();
+        }
+        if (token) {
+          await saveStateToDriveCloud(token, onlineSnapshot).catch(() => undefined);
           await syncGoogleDriveFolder(token);
           await refreshCacheStats();
+        }
+        if (fsSavedAt || token) {
+          setLastCloudSyncAt(fsSavedAt ?? new Date().toISOString());
+          setCloudSyncStatus('synced');
           pushToast({
-            title: 'Modo online retomado · Drive sincronizado',
-            description: 'Alterações feitas offline foram enviadas ao seu Google Drive.',
+            title: 'Modo online retomado · Nuvem sincronizada',
+            description: 'Alterações feitas offline foram enviadas para todos os seus aparelhos.',
             tone: 'mint',
           });
-        } catch {
-          setCloudSyncStatus('error');
+        } else {
+          setCloudSyncStatus('disconnected');
           pushToast({
             title: 'Modo online retomado',
-            description: 'Clique em "Sincronizar Drive" no cabeçalho para enviar alterações feitas offline.',
-            tone: 'gold',
+            description: 'Entre com sua conta Google para sincronizar alterações feitas offline.',
+            tone: 'lavender',
           });
         }
-      } else {
-        setCloudSyncStatus('disconnected');
+      } catch {
+        setCloudSyncStatus('error');
         pushToast({
           title: 'Modo online retomado',
-          description: 'Clique em "Sincronizar Drive" no cabeçalho para atualizar a nuvem.',
-          tone: 'lavender',
+          description: 'Não foi possível enviar as alterações agora. Tentaremos novamente automaticamente.',
+          tone: 'gold',
         });
       }
     }
-  }, [state, syncGoogleDriveFolder, refreshCacheStats, pushToast]);
+  }, [state, syncGoogleDriveFolder, refreshCacheStats, pushToast, pushStateToFirestoreCloud]);
 
   const clearUnusedPcCaches = useCallback(async () => {
     // Preserve ONLY explicitly downloaded offline subject documents & manual local uploads

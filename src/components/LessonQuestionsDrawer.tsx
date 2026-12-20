@@ -332,12 +332,12 @@ export const LessonQuestionsDrawer: React.FC<LessonQuestionsDrawerProps> = ({
   return (
     <>
       {/* Floating Per-Lesson Cebraspe Questions Button (positioned above FloatingAgendaWidget) */}
-      <div className="fixed bottom-[122px] lg:bottom-20 left-4 z-30">
+      <div className="fixed bottom-[calc(7.6rem+env(safe-area-inset-bottom))] lg:bottom-20 left-3 sm:left-4 z-30">
         <button
           type="button"
           onClick={() => setOpen(true)}
           title="Abrir questões estilo Cebraspe desta aula (prática livre + nota e métricas)"
-          className="group flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-[#9674C4] hover:bg-[#7F5CAF] text-white shadow-lg shadow-[#9674C4]/30 border border-white/20 transition-all hover:scale-[1.02] active:scale-[0.99]"
+          className="group flex items-center gap-2 px-3.5 sm:px-4 h-11 rounded-2xl bg-[#9674C4] hover:bg-[#7F5CAF] text-white shadow-lg shadow-[#9674C4]/30 border border-white/20 transition-all hover:scale-[1.02] active:scale-[0.99]"
         >
           <FileQuestion className="w-4 h-4 shrink-0" />
           <span className="text-xs sm:text-sm font-semibold whitespace-nowrap">

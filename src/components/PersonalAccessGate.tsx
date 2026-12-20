@@ -98,7 +98,7 @@ export const PersonalAccessGate: React.FC<PersonalAccessGateProps> = ({ children
           <div className="flex items-start gap-2.5 pt-1 border-t border-[#E5E7F0] dark:border-[#2C3044]">
             <Cloud className="w-4 h-4 text-[#2A7B55] dark:text-[#7AD9A8] shrink-0 mt-0.5" />
             <p className="text-[#697386] dark:text-[#A1A8BD] leading-relaxed">
-              Ao entrar com sua conta Google, todas as aulas geradas, progresso, anotações e PDFs são carregados diretamente do seu Google Drive (sem custos de servidor ou API).
+              Ao entrar com sua conta Google, todas as suas aulas já prontas, textos didáticos do Prof. Caio, grifos, flashcards e progresso carregam automaticamente em tempo real no Mac, iMac, iPhone ou iPad — sem precisar reprocessar nada.
             </p>
           </div>
         </div>
@@ -145,9 +145,7 @@ export const PersonalAccessGate: React.FC<PersonalAccessGateProps> = ({ children
             )}
             <span>
               {driveAuthLoading
-                ? 'Conectando ao Google Drive...'
-                : driveRememberedEmail
-                ? 'Entrar com Google e reconectar Drive'
+                ? 'Carregando seus estudos na nuvem...'
                 : 'Entrar com Google'}
             </span>
           </button>
@@ -175,7 +173,7 @@ export const PersonalAccessGate: React.FC<PersonalAccessGateProps> = ({ children
         {/* Footer Privacy Note */}
         <div className="flex items-center justify-center gap-1.5 text-[11px] text-[#697386] dark:text-[#A1A8BD]">
           <ShieldCheck className="w-3.5 h-3.5 text-[#9674C4] shrink-0" />
-          <span>Seus PDFs originais nunca são alterados · Progresso salvo automaticamente na nuvem</span>
+          <span>Banco de dados unificado em tempo real · Mesmo progresso em qualquer aparelho</span>
         </div>
       </div>
     </div>

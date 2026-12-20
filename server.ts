@@ -24,7 +24,7 @@ const CACHE_TTL_MS = 1000 * 60 * 60 * 4; // 4 hours
 const MAX_CACHE_SIZE = 250;
 
 const rateLimitWindow: number[] = [];
-const RATE_LIMIT_MAX_PER_MIN = 45;
+const RATE_LIMIT_MAX_PER_MIN = 90;
 
 // Server-side daily AI request & token tracker (keyed by America/Sao_Paulo date)
 let serverAiUsageDate = '';
@@ -443,18 +443,22 @@ async function extractPdfPagesFromBuffer(
 }
 
 const FLUCTUATE_ACTION_PROMPTS: Record<string, string> = {
+  pesquisar:
+    'O aluno selecionou esta palavra ou frase durante a leitura e clicou em Pesquisar na IA. Explique de forma bem clara, direta e sem enrolação em 3 blocos curtinhos: 1) **Em português claro** (o que isso significa de verdade); 2) **Na prática** (um exemplo concreto rápido); 3) **Na prova do Cebraspe** (o ponto de atenção para não cair em pegadinha).',
+  pergunta:
+    'Responda diretamente à pergunta ou dúvida do aluno de forma muito clara, objetiva e didática, como um ótimo professor de pré-vestibular explicando passo a passo com um exemplo concreto.',
   simples:
-    'Explique o conceito do trecho de forma clara, didática e acessível em Português do Brasil, sem perder rigor técnico.',
+    'Explique o conceito do trecho de forma bem simples, clara e direta ao ponto em Português do Brasil, traduzindo qualquer termo técnico ou jurídico sem enrolação.',
   exemplo:
-    'Dê um exemplo prático contextualizado no trabalho de um Analista Legislativo (Jornalismo) na Câmara dos Deputados.',
+    'Dê um exemplo prático, concreto e fácil de visualizar (do cotidiano ou da Câmara dos Deputados) que faça o conceito grudar na cabeça na hora.',
   cebraspe:
-    'Explique como a banca Cebraspe costuma abordar esse conceito em provas de Certo ou Errado, sem inventar estatísticas ou questões oficiais anteriores.',
+    'Explique como a banca Cebraspe costuma cobrar esse ponto em itens de Certo ou Errado (sem inventar estatísticas ou números de provas anteriores).',
   pegadinha:
-    'Aponte quais trocas conceituais, restrições absolutas ou exceções costumam gerar pegadinhas sobre este trecho.',
+    'Aponte direto ao ponto quais palavras, exceções ou trocas o Cebraspe costuma usar para transformar uma frase verdadeira em pegadinha neste tema.',
   novamente:
-    'Reexplique o mesmo conteúdo por uma abordagem diferente, usando analogia clara e síntese em tópicos curtos.',
+    'Reexplique o mesmo conteúdo por um ângulo totalmente diferente, usando uma analogia simples e tópicos curtos.',
   questao:
-    'Crie 1 item de treino INÉDITO e claramente rotulado como [Item de Prática Gerado por IA] no formato Cebraspe (Certo ou Errado), seguido de gabarito comentado.',
+    'Crie 1 item de treino INÉDITO no estilo Cebraspe (Certo ou Errado), rotulado como [Item de Prática], seguido do gabarito comentado em 3 linhas claras.',
 };
 
 const LESSON_GENERATION_JSON_SCHEMA = {
@@ -1642,30 +1646,29 @@ ${formattedSource}`,
 
   app.post('/api/ai/fluctuate', async (req, res) => {
     syncServerDailyUsage();
-    const { excerpt, action, lessonTitle, aiEnabledByUser } = req.body ?? {};
+    const { excerpt, action, lessonTitle, followUpQuestion } = req.body ?? {};
 
-    if (aiEnabledByUser !== true) {
-      res.status(403).json({
-        error:
-          'O tutor Fluctuate com IA está desativado nas Configurações do estudante.',
-      });
-      return;
-    }
-
-    if (typeof excerpt !== 'string' || excerpt.trim().length < 3 || excerpt.length > 1500) {
+    if (typeof excerpt !== 'string' || excerpt.trim().length < 2 || excerpt.length > 1800) {
       res.status(400).json({
-        error: 'Trecho inválido. Envie entre 3 e 1500 caracteres.',
+        error: 'Digite uma dúvida ou selecione um trecho válido (mínimo 2 caracteres).',
       });
       return;
     }
 
-    const actionPrompt = FLUCTUATE_ACTION_PROMPTS[String(action)];
-    if (!actionPrompt) {
-      res.status(400).json({ error: 'Ação pedagógica desconhecida.' });
-      return;
-    }
+    const normalizedAction =
+      typeof action === 'string' && FLUCTUATE_ACTION_PROMPTS[action]
+        ? action
+        : 'pergunta';
+    const actionPrompt = FLUCTUATE_ACTION_PROMPTS[normalizedAction];
 
-    const cacheKey = `fluctuate:${action}:${excerpt.trim().toLowerCase()}`;
+    const extraQuestion =
+      typeof followUpQuestion === 'string' && followUpQuestion.trim().length > 0
+        ? followUpQuestion.trim().slice(0, 600)
+        : '';
+
+    const cacheKey = `fluctuate_caio_v2:${normalizedAction}:${excerpt
+      .trim()
+      .toLowerCase()}:${extraQuestion.toLowerCase()}`;
     const cached = getCached<{ answer: string; disclaimer: string }>(cacheKey);
     if (cached) {
       res.json({ ...cached, cached: true });
@@ -1675,7 +1678,7 @@ ${formattedSource}`,
     if (!checkRateLimit()) {
       res.status(429).json({
         error:
-          'Limite de requisições por minuto atingido. Aguarde alguns instantes e tente novamente.',
+          'Muitas consultas seguidas. Aguarde alguns segundos e tente novamente.',
       });
       return;
     }
@@ -1684,27 +1687,39 @@ ${formattedSource}`,
     if (!ai) {
       res.status(503).json({
         error:
-          'A chave GEMINI_API_KEY não está configurada no servidor (Settings > Secrets). O restante da plataforma continua funcionando normalmente offline.',
+          'A chave GEMINI_API_KEY não está configurada no servidor (Settings > Secrets).',
       });
       return;
     }
 
     try {
-      const interaction = await ai.interactions.create({
-        model: 'gemini-4-hydrogen',
+      const userPrompt = extraQuestion
+        ? `Aula em estudo: ${String(lessonTitle || 'Câmara dos Deputados')}\nTrecho ou termo em foco: "${excerpt.trim()}"\nPergunta específica do aluno: ${extraQuestion}\n\nInstrução: ${actionPrompt}`
+        : `Aula em estudo: ${String(lessonTitle || 'Câmara dos Deputados')}\nTrecho, termo ou pergunta do aluno:\n"${excerpt.trim()}"\n\nInstrução: ${actionPrompt}`;
+
+      const interactionPromise = ai.interactions.create({
+        model: 'gemini-helium',
         store: false,
         system_instruction:
-          'Você é um tutor privado especialista em preparação para o concurso da Câmara dos Deputados (Analista Legislativo — Jornalismo, banca Cebraspe). Responda sempre em Português do Brasil claro, objetivo e estruturado. Nunca invente números de artigos, jurisprudência, questões oficiais passadas ou estatísticas não fornecidas pelo estudante. Quando mencionar dispositivos legais ou normas, lembre o estudante de confirmar a redação vigente no PDF oficial.',
-        input: `Aula de contexto: ${String(lessonTitle || 'Estudo geral')}\nTrecho selecionado pelo estudante:\n"${excerpt.trim()}"\n\nPedido: ${actionPrompt}`,
+          'Você é o Professor Caio Mendes, professor de pré-vestibular e mentor especialista na preparação para Analista Legislativo (Jornalismo) da Câmara dos Deputados (banca Cebraspe). ' +
+          'Sua escrita é extremamente clara, leve, objetiva e direta ao ponto — sem enrolação e sem juridiquês. ' +
+          'Sempre explique cada partezinha com clareza, traduza artigos de lei para português simples e traga exemplos práticos fáceis de entender. ' +
+          'Nunca invente números de artigos, leis ou jurisprudência. Seja conciso (parágrafos curtos e listas quando ajudar).',
+        input: userPrompt,
         generation_config: {
-          thinking_level: 'low',
+          thinking_level: 'minimal',
         },
       });
 
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('FLUCTUATE_TIMEOUT')), 25_000)
+      );
+
+      const interaction = await Promise.race([interactionPromise, timeoutPromise]);
       const answer = interaction.output_text?.trim();
       if (!answer) {
         res.status(502).json({
-          error: 'O modelo não retornou conteúdo textual nesta tentativa.',
+          error: 'O Prof. Caio não conseguiu gerar resposta agora. Tente novamente.',
         });
         return;
       }
@@ -1715,15 +1730,17 @@ ${formattedSource}`,
       const payload = {
         answer,
         disclaimer:
-          'Conteúdo gerado por IA para apoio didático. Nunca trate informações jurídicas ou acadêmicas geradas como verificadas sem conferir nos documentos oficiais da Biblioteca.',
+          'Prof. Caio Mendes (IA didática) · Confirme sempre redações literais de artigos no PDF oficial da Biblioteca.',
       };
       setCached(cacheKey, payload);
       res.json({ ...payload, cached: false });
     } catch (err) {
       console.error('Erro em /api/ai/fluctuate:', err);
-      res.status(502).json({
-        error:
-          'Não foi possível concluir a consulta ao Gemini no momento. Verifique a configuração da chave em Settings > Secrets.',
+      const isTimeout = err instanceof Error && err.message === 'FLUCTUATE_TIMEOUT';
+      res.status(isTimeout ? 504 : 502).json({
+        error: isTimeout
+          ? 'A resposta demorou demais. Clique para tentar novamente — normalmente leva 2 segundos.'
+          : 'Não foi possível consultar a IA agora. Tente novamente em instantes.',
       });
     }
   });
@@ -2165,13 +2182,13 @@ ${essayText.trim()}`,
       pageRange,
     } = req.body ?? {};
 
-    if (typeof rawText !== 'string' || rawText.trim().length < 60) {
+    if (typeof rawText !== 'string' || rawText.trim().length < 25) {
       res.status(400).json({ error: 'Texto-fonte muito curto para reescrita didática.' });
       return;
     }
 
     const trimmedSource = rawText.trim().slice(0, 22000);
-    const cacheKey = `rewrite_v1:${crypto
+    const cacheKey = `rewrite_caio_v2:${crypto
       .createHash('sha256')
       .update(`${String(subjectName || '')}|${String(chapterTitle || '')}|${trimmedSource}`)
       .digest('hex')}`;
@@ -2208,23 +2225,23 @@ ${essayText.trim()}`,
         model: 'gemini-helium',
         store: false,
         system_instruction:
-          'Você é o melhor professor particular do Brasil preparando um aluno com TDAH para Analista Legislativo (Comunicação Social / Jornalismo) na Câmara dos Deputados (banca Cebraspe). ' +
-          'Sua missão é REESCREVER COMPLETAMENTE o conteúdo do PDF enviado criando um TEXTO NOVO, gostoso de ler, fluido, prático, direto ao ponto e ágil — NUNCA copie e cole frases soltas ou burocráticas do PDF! ' +
-          'Regras de ouro: ' +
-          '1) Escreva como um mentor inteligente explicando de forma cristalina, natural e envolvente, sem enrolação e sem juridiquês desnecessário (traduza termos difíceis logo em seguida). ' +
-          '2) Parágrafos curtos (2 a 4 linhas), ritmo agradável, usando **negrito** com critério em artigos, quóruns, prazos, exceções e palavras-chave que decidem itens do Cebraspe. ' +
-          '3) Divida o capítulo em micro-blocos lógicos com subtítulos claros (### na mente do aluno), listas objetivas quando enumerar regras e exemplos práticos concretos. ' +
-          '4) Fidelidade total ao conteúdo-fonte: cubra TODOS os conceitos, artigos, prazos e exceções presentes no trecho enviado, mas NUNCA invente números de artigos, leis ou prazos que não estejam no material ou no ordenamento vigente citado. ' +
-          '5) Ignore completamente rodapés de cursinho, números de página soltos, nomes de professores ou URLs que aparecerem no texto bruto.',
+          'Você é o Professor Caio Mendes — o melhor professor de pré-vestibular do Brasil, agora dando aula particular ao Carlos (que tem TDAH e precisa de clareza máxima) para Analista Legislativo (Jornalismo) na Câmara dos Deputados (banca Cebraspe). ' +
+          'Sua missão é REESCREVER 100% do capítulo criando uma aula NOVA, limpa, gostosa de ler, direta ao ponto e sem demora — NUNCA copie texto burocrático de PDF e NUNCA misture lei seca com explicação num bloco confuso! ' +
+          'Estilo obrigatório do Prof. Caio Mendes (pré-vestibular): ' +
+          '1) Explique CADA PARTEZINHA separada, em ordem lógica, indo direto ao ponto. Primeiro diga o que é em português super claro, depois explique o porquê e dê um exemplo concreto. ' +
+          '2) Quando o texto-fonte trouxer artigos de lei ou do Regimento Interno, NÃO jogue o texto seco misturado: traduza o artigo para português simples (ex.: "O que o **art. 58 da CF** diz na prática é bem simples: ...") e destaque só a regra que cai na prova. ' +
+          '3) Parágrafos bem curtinhos (2 a 3 linhas no máximo), ritmo ágil, usando **negrito** em palavras-chave, prazos, quóruns, exceções e artigos que decidem a questão. ' +
+          '4) Em CADA seção (`sections`), traga um subtítulo bem direto (`heading`), explicação cristalina (`paragraphs`), pontos objetivos (`bulletPoints` quando listar regras/tipos) e um `practicalExample` concreto para fixar na hora. ' +
+          '5) Fidelidade absoluta ao conteúdo-fonte: cubra TODOS os conceitos, artigos, prazos e exceções presentes no trecho, sem inventar números de artigos ou prazos. Ignore rodapés de PDF, números de página ou propagandas de cursinho.',
         input: `Disciplina: ${String(subjectName || 'Concurso Câmara dos Deputados')}
 Aula: ${String(lessonTitle || 'Aula de estudo')}
 Capítulo original: ${String(chapterTitle || 'Capítulo')}
 Páginas de referência: ${String(pageRange || 'Material original')}
 
-CONTEÚDO-FONTE EXTRAÍDO DO PDF (REESCREVA 100% EM TEXTO NOVO, DIDÁTICO, PRÁTICO E GOSTOSO DE LER):
+CONTEÚDO-FONTE PARA O PROF. CAIO MENDES TRANSFORMAR EM AULA DIDÁTICA, DIRETA E CLARA:
 ${trimmedSource}`,
         generation_config: {
-          thinking_level: 'low',
+          thinking_level: 'minimal',
         },
         response_format: {
           type: 'text',

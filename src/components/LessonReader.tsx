@@ -89,9 +89,9 @@ export const LessonReader: React.FC<{
     addPdfAnnotation,
     updatePdfAnnotation,
     deletePdfAnnotation,
-    askFluctuateFromSelection,
+    addFlashcard,
+    pushToast,
     rebuildLessonTextFromPdf,
-    rewriteChapterWithGemini,
     rewriteLessonWithGemini,
     rewritingLessonProgress,
     offlineMode,
@@ -103,16 +103,15 @@ export const LessonReader: React.FC<{
   const [showQuickNotes, setShowQuickNotes] = useState(false);
   const [smartBoldingEnabled, setSmartBoldingEnabled] = useState(true);
   const [rebuildingFromPdf, setRebuildingFromPdf] = useState(false);
-  const [rewritingChapterId, setRewritingChapterId] = useState<string | null>(null);
   const autoRebuiltLessonIdsRef = useRef<Set<string>>(new Set());
   const autoRewrittenLessonIdsRef = useRef<Set<string>>(new Set());
 
   const isRewritingThisLesson = rewritingLessonProgress?.lessonId === lesson.id;
   const pendingRewriteCount = lesson.chapters.filter(
-    (ch) => (ch.didacticRewriteVersion ?? 0) < 1
+    (ch) => (ch.didacticRewriteVersion ?? 0) < 2
   ).length;
   const hasAnyRewrittenChapter = lesson.chapters.some(
-    (ch) => (ch.didacticRewriteVersion ?? 0) >= 1
+    (ch) => (ch.didacticRewriteVersion ?? 0) >= 2
   );
 
   // Automatically upgrade legacy PDF lessons (built before lossless geometric extraction)
@@ -152,7 +151,7 @@ export const LessonReader: React.FC<{
     rebuildLessonTextFromPdf,
   ]);
 
-  // Automatically rewrite chapters into fresh, practical, agile TDAH-friendly prose on open
+  // Automatically rewrite chapters in Professor Caio Mendes's didactic voice whenever opened
   useEffect(() => {
     if (activeLessonStage !== 'teoria') return;
     if (offlineMode || rebuildingFromPdf) return;
@@ -198,7 +197,7 @@ export const LessonReader: React.FC<{
       if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
 
       const text = sel.toString().replace(/\s+/g, ' ').trim();
-      if (text.length < 3 || text.length > 900) return;
+      if (text.length < 2 || text.length > 900) return;
 
       const container = theoryContainerRef.current;
       if (!container) return;
@@ -236,7 +235,18 @@ export const LessonReader: React.FC<{
         pageNumber: Number.isFinite(pageNumAttr) && pageNumAttr > 0 ? pageNumAttr : 1,
         x: rect.left + rect.width / 2,
         y: rect.top,
+        bottomY: rect.bottom,
       });
+    };
+
+    let selectionChangeTimer: number | null = null;
+    const handleSelectionChange = () => {
+      if (selectionChangeTimer) window.clearTimeout(selectionChangeTimer);
+      selectionChangeTimer = window.setTimeout(() => {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed) return;
+        captureSelection();
+      }, 220);
     };
 
     const handleMouseUp = (e: MouseEvent) => {
@@ -252,8 +262,10 @@ export const LessonReader: React.FC<{
       setEditingAnnotation(null);
     };
 
-    const handleTouchEnd = () => {
-      window.setTimeout(captureSelection, 60);
+    const handleTouchEnd = (e: TouchEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-lesson-highlight-ui="true"]')) return;
+      window.setTimeout(captureSelection, 140);
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -266,11 +278,14 @@ export const LessonReader: React.FC<{
     document.addEventListener('mouseup', handleMouseUp);
     document.addEventListener('mousedown', handleMouseDown);
     document.addEventListener('touchend', handleTouchEnd);
+    document.addEventListener('selectionchange', handleSelectionChange);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
+      if (selectionChangeTimer) window.clearTimeout(selectionChangeTimer);
       document.removeEventListener('mouseup', handleMouseUp);
       document.removeEventListener('mousedown', handleMouseDown);
       document.removeEventListener('touchend', handleTouchEnd);
+      document.removeEventListener('selectionchange', handleSelectionChange);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [activeLessonStage, lesson.title]);
@@ -737,14 +752,14 @@ export const LessonReader: React.FC<{
                 </div>
               )}
 
-              {/* Live Didactic Rewriter Progress Banner */}
+              {/* Live Didactic Preparation Progress Banner (Professor Caio Mendes) */}
               {isRewritingThisLesson && rewritingLessonProgress && (
-                <div className="rounded-2xl bg-[#E9DFF8]/55 dark:bg-[#2D2340]/75 border border-[#C9B3EC] dark:border-[#49376B] px-5 py-3.5 space-y-2">
+                <div className="rounded-2xl bg-[#E9DFF8]/55 dark:bg-[#2D2340]/75 border border-[#C9B3EC] dark:border-[#49376B] px-4 sm:px-5 py-3.5 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm text-[#3F2B63] dark:text-[#DFD0FA]">
                     <span className="inline-flex items-center gap-2 font-medium">
                       <Sparkles className="w-4 h-4 text-[#7B58AD] dark:text-[#C5AEED] animate-pulse shrink-0" />
                       <span>
-                        Reescrevendo a aula em linguagem nova, prática e gostosa de ler (
+                        Prof. Caio Mendes está preparando a aula didática (
                         {rewritingLessonProgress.completed}/{rewritingLessonProgress.total} capítulos)
                       </span>
                     </span>
@@ -771,10 +786,10 @@ export const LessonReader: React.FC<{
               )}
 
               {/* Reading Comfort & Highlighter Bar */}
-              <div className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+              <div className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2 text-xs font-medium text-[#3A4154] dark:text-[#CFD4E3]">
                   <Highlighter className="w-4 h-4 text-[#9674C4] shrink-0" />
-                  <span>Selecione qualquer trecho com o mouse para grifar com cores ou anotar</span>
+                  <span>Selecione qualquer palavra ou frase para grifar ou pesquisar na IA</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -791,34 +806,6 @@ export const LessonReader: React.FC<{
                     <Bold className="w-3.5 h-3.5" />
                     <span>Negrito guiado</span>
                   </button>
-
-                  {!offlineMode && (
-                    <button
-                      type="button"
-                      disabled={isRewritingThisLesson || rebuildingFromPdf}
-                      onClick={() =>
-                        void rewriteLessonWithGemini(lesson.id, {
-                          silent: false,
-                          forceAll: pendingRewriteCount === 0,
-                        })
-                      }
-                      title="Reescreve os capítulos em texto novo, prático e direto ao ponto (sem copiar do PDF)"
-                      className="px-3 py-1.5 rounded-lg border border-[#C9B3EC] dark:border-[#49376B] bg-[#E9DFF8]/55 dark:bg-[#2D2340] hover:bg-[#E9DFF8] text-xs font-medium text-[#4C3575] dark:text-[#D5C3F5] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60"
-                    >
-                      <Sparkles
-                        className={`w-3.5 h-3.5 text-[#7B58AD] dark:text-[#C5AEED] ${
-                          isRewritingThisLesson ? 'animate-pulse' : ''
-                        }`}
-                      />
-                      <span>
-                        {isRewritingThisLesson
-                          ? 'Reescrevendo…'
-                          : pendingRewriteCount > 0
-                          ? `Reescrever aula (${pendingRewriteCount})`
-                          : 'Reescrever de novo'}
-                      </span>
-                    </button>
-                  )}
 
                   {ttsPlaying ? (
                     <button
@@ -960,64 +947,34 @@ export const LessonReader: React.FC<{
                       data-lesson-chapter-id={chapter.id}
                       data-lesson-chapter-label={`${chapter.number} · ${chapter.title}`}
                       data-lesson-page-number={String(chapterPageNum)}
-                      className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] p-6 sm:p-8 space-y-6"
+                      className="rounded-2xl bg-white dark:bg-[#1A1C28] border border-[#E5E7F0] dark:border-[#2C3044] p-4 sm:p-8 space-y-5 sm:space-y-6"
                     >
                       <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[#E5E7F0] dark:border-[#2C3044]">
                         <div>
                           <p className="text-xs font-medium text-[#7B58AD] dark:text-[#C5AEED]">
                             Capítulo {chapter.number} · ~{chapter.estimatedMinutes} min
-                            {(chapter.didacticRewriteVersion ?? 0) >= 1
-                              ? ' · Texto didático'
-                              : ' · Selecione texto para grifar'}
+                            {(chapter.didacticRewriteVersion ?? 0) >= 2
+                              ? ' · Prof. Caio Mendes'
+                              : ''}
                           </p>
                           <h3 className="text-lg sm:text-xl font-semibold mt-1 leading-snug">
                             {cleanRawPdfText(chapter.title)}
                           </h3>
                         </div>
-                        <div className="flex items-center gap-3">
-                          {!offlineMode && (
-                            <button
-                              type="button"
-                              disabled={
-                                rewritingChapterId === chapter.id || isRewritingThisLesson
-                              }
-                              onClick={() => {
-                                setRewritingChapterId(chapter.id);
-                                void rewriteChapterWithGemini(lesson.id, chapter.id, {
-                                  silent: false,
-                                  force: true,
-                                }).finally(() => setRewritingChapterId(null));
-                              }}
-                              title="Reescrever este capítulo em linguagem nova, prática e direta ao ponto"
-                              className="text-xs font-medium text-[#7B58AD] dark:text-[#C5AEED] hover:underline inline-flex items-center gap-1 disabled:opacity-50"
-                            >
-                              <Sparkles
-                                className={`w-3.5 h-3.5 ${
-                                  rewritingChapterId === chapter.id ? 'animate-pulse' : ''
-                                }`}
-                              />
-                              <span>
-                                {rewritingChapterId === chapter.id
-                                  ? 'Reescrevendo…'
-                                  : 'Reescrever'}
-                              </span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() =>
-                              speakChapterText(
-                                `${chapter.title}. ${structuredBlocks
-                                  .map((b) => (b.items ? b.items.join('. ') : b.text ?? ''))
-                                  .join(' ')}`
-                              )
-                            }
-                            className="text-xs font-medium text-[#697386] dark:text-[#A1A8BD] hover:text-[#9674C4] inline-flex items-center gap-1"
-                          >
-                            <Volume2 className="w-3.5 h-3.5" />
-                            <span>Ouvir capítulo</span>
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            speakChapterText(
+                              `${chapter.title}. ${structuredBlocks
+                                .map((b) => (b.items ? b.items.join('. ') : b.text ?? ''))
+                                .join(' ')}`
+                            )
+                          }
+                          className="text-xs font-medium text-[#697386] dark:text-[#A1A8BD] hover:text-[#9674C4] inline-flex items-center gap-1 py-1"
+                        >
+                          <Volume2 className="w-3.5 h-3.5" />
+                          <span>Ouvir capítulo</span>
+                        </button>
                       </div>
 
                       {/* Didactic Summary Lead ("Ideia central em 10 segundos") */}
@@ -1770,13 +1727,25 @@ export const LessonReader: React.FC<{
         )}
       </div>
 
-      {/* Floating Mouse-Selection Colored Highlighter Toolbar */}
+      {/* Floating Mouse/Touch Selection Toolbar + Inline "Pesquisar na IA" Popup */}
       <LessonSelectionToolbar
         selection={pendingSelection}
+        lessonTitle={lesson.title}
         onHighlight={handleSaveLessonHighlight}
-        onAskFluctuate={(quoteText, chapterLabel) =>
-          askFluctuateFromSelection(quoteText, `${lesson.title} · ${chapterLabel}`)
-        }
+        onCreateFlashcard={(quoteText, answerText) => {
+          addFlashcard({
+            subjectId: lesson.subjectId,
+            lessonId: lesson.id,
+            type: 'aberta',
+            front: `O que significa / como cai: "${quoteText.slice(0, 180)}"?`,
+            back: answerText,
+            tags: ['Prof. Caio', 'Pesquisa rápida'],
+          });
+          pushToast({
+            title: 'Flashcard salvo na disciplina!',
+            tone: 'lavender',
+          });
+        }}
         onClose={() => setPendingSelection(null)}
       />
 

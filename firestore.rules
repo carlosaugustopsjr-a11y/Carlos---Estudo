@@ -1,0 +1,338 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Phase 3: Hardened Global Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Strict verified single-owner personal identity gate (prevents email spoofing & cross-user PII access)
+    function isVerifiedPersonalOwner(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'carlosaugustopsjr@gmail.com';
+    }
+
+    // Pillar 1: Master Gate — subcollections require active parent /users/{userId} owned by request.auth.uid
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId))
+        && get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid;
+    }
+
+    // Pillar 2: Validation Blueprint — UserProfile (synchronized verbatim with firebase-blueprint.json)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'studentName',
+          'xp',
+          'streakDays',
+          'longestStreak',
+          'lastActiveDate',
+          'activeLessonId',
+          'schemaVersion',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'studentName',
+          'xp',
+          'streakDays',
+          'longestStreak',
+          'lastActiveDate',
+          'activeLessonId',
+          'schemaVersion',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() >= 5
+        && data.email.size() <= 254
+        && data.email == request.auth.token.email
+        && data.studentName is string
+        && data.studentName.size() >= 1
+        && data.studentName.size() <= 120
+        && data.xp is number
+        && data.xp >= 0
+        && data.xp <= 10000000
+        && data.streakDays is number
+        && data.streakDays >= 0
+        && data.streakDays <= 3650
+        && data.longestStreak is number
+        && data.longestStreak >= 0
+        && data.longestStreak <= 3650
+        && data.lastActiveDate is string
+        && data.lastActiveDate.size() <= 32
+        && data.activeLessonId is string
+        && data.activeLessonId.size() <= 128
+        && data.schemaVersion is number
+        && data.schemaVersion >= 1
+        && data.schemaVersion <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Pillar 2: Validation Blueprint — StudyStateSection (synchronized verbatim with firebase-blueprint.json)
+    function isAllowedSectionId(sectionId) {
+      return sectionId in [
+        'profile_settings',
+        'progress_logs',
+        'inaugural',
+        'library_catalog',
+        'flashcards',
+        'questions',
+        'annotations_notes',
+        'essays_mistakes',
+        'audit_calendar'
+      ];
+    }
+
+    function isValidStateSection(data, userId, sectionId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'sectionId',
+          'contentHash',
+          'payload',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'sectionId',
+          'contentHash',
+          'payload',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.sectionId is string
+        && data.sectionId.size() >= 1
+        && data.sectionId.size() <= 64
+        && data.sectionId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.sectionId == sectionId
+        && isAllowedSectionId(data.sectionId)
+        && data.contentHash is string
+        && data.contentHash.size() >= 1
+        && data.contentHash.size() <= 64
+        && data.contentHash.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.payload is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Pillar 2: Validation Blueprint — StudyLesson (synchronized verbatim with firebase-blueprint.json)
+    function isValidLessonOrigin(origin) {
+      return origin in ['demonstracao', 'usuario', 'ia_aguardando_auditoria', 'auditado'];
+    }
+
+    function isValidStudyLesson(data, userId, lessonId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'lessonId',
+          'subjectId',
+          'origin',
+          'title',
+          'contentHash',
+          'lessonData',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'lessonId',
+          'subjectId',
+          'origin',
+          'title',
+          'contentHash',
+          'lessonData',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidId(data.lessonId)
+        && data.lessonId == lessonId
+        && data.subjectId is string
+        && data.subjectId.size() >= 1
+        && data.subjectId.size() <= 64
+        && data.subjectId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.origin is string
+        && data.origin.size() >= 1
+        && data.origin.size() <= 32
+        && isValidLessonOrigin(data.origin)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 300
+        && data.contentHash is string
+        && data.contentHash.size() >= 1
+        && data.contentHash.size() <= 64
+        && data.contentHash.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.lessonData is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Collection 1: /users/{userId} — Master Gate & Isolated PII Profile
+    match /users/{userId} {
+      allow get: if isVerifiedPersonalOwner(userId)
+        && isValidId(userId)
+        && (resource == null || existing().uid == request.auth.uid);
+
+      // Strictly forbid listing /users to prevent PII scraping
+      allow list: if false;
+
+      allow create: if isVerifiedPersonalOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedPersonalOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: SyncProfileMetrics
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'studentName',
+            'xp',
+            'streakDays',
+            'longestStreak',
+            'lastActiveDate',
+            'activeLessonId',
+            'schemaVersion',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if false;
+
+      // Collection 2: /users/{userId}/state/{sectionId} — Partitioned Native State Maps
+      match /state/{sectionId} {
+        allow get: if isVerifiedPersonalOwner(userId)
+          && isValidId(userId)
+          && isValidId(sectionId)
+          && (resource == null || existing().ownerId == request.auth.uid)
+          && parentUserExists(userId);
+
+        // Pillar 8: Secure List Query — explicitly validates resource.data.ownerId on rules side
+        allow list: if isVerifiedPersonalOwner(userId)
+          && isValidId(userId)
+          && resource.data.ownerId == request.auth.uid
+          && parentUserExists(userId);
+
+        allow create: if isVerifiedPersonalOwner(userId)
+          && isValidId(userId)
+          && isValidId(sectionId)
+          && isValidStateSection(incoming(), userId, sectionId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isVerifiedPersonalOwner(userId)
+          && isValidId(userId)
+          && isValidId(sectionId)
+          && isValidStateSection(incoming(), userId, sectionId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().sectionId == existing().sectionId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: SyncStateSection
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'contentHash',
+              'payload',
+              'updatedAt'
+            ])
+          )
+          && parentUserExists(userId);
+
+        allow delete: if isVerifiedPersonalOwner(userId)
+          && isValidId(userId)
+          && isValidId(sectionId)
+          && existing().ownerId == request.auth.uid
+          && parentUserExists(userId);
+      }
+
+      // Collection 3: /users/{userId}/lessons/{lessonId} — Per-Lesson Native Documents
+      match /lessons/{lessonId} {
+        allow get: if isVerifiedPersonalOwner(userId)
+          && isValidId(userId)
+          && isValidId(lessonId)
+          && (resource == null || existing().ownerId == request.auth.uid)
+          && parentUserExists(userId);
+
+        // Pillar 8: Secure List Query — explicitly validates resource.data.ownerId on rules side
+        allow list: if isVerifiedPersonalOwner(userId)
+          && isValidId(userId)
+          && resource.data.ownerId == request.auth.uid
+          && parentUserExists(userId);
+
+        allow create: if isVerifiedPersonalOwner(userId)
+          && isValidId(userId)
+          && isValidId(lessonId)
+          && isValidStudyLesson(incoming(), userId, lessonId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isVerifiedPersonalOwner(userId)
+          && isValidId(userId)
+          && isValidId(lessonId)
+          && isValidStudyLesson(incoming(), userId, lessonId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().lessonId == existing().lessonId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: SyncLessonContent
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'subjectId',
+              'origin',
+              'title',
+              'contentHash',
+              'lessonData',
+              'updatedAt'
+            ])
+          )
+          && parentUserExists(userId);
+
+        allow delete: if isVerifiedPersonalOwner(userId)
+          && isValidId(userId)
+          && isValidId(lessonId)
+          && existing().ownerId == request.auth.uid
+          && parentUserExists(userId);
+      }
+    }
+  }
+}

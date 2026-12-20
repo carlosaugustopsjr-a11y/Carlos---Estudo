@@ -1,5 +1,6 @@
 import React from 'react';
 import { CommitmentPinModal } from './components/CommitmentPinModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { FloatingAgendaWidget } from './components/FloatingAgendaWidget';
 import { FloatingDailyLessonsDrawer } from './components/FloatingDailyLessonsDrawer';
 import { FluctuateTutor } from './components/FluctuateTutor';
@@ -65,17 +66,19 @@ const ActiveSectionRouter: React.FC = () => {
 
 export default function App() {
   return (
-    <StudyProvider>
-      <LayoutShell>
-        <ActiveSectionRouter />
-      </LayoutShell>
-      <PdfSourceViewer />
-      <CommitmentPinModal />
-      <FloatingAgendaWidget />
-      <FloatingDailyLessonsDrawer />
-      <PomegranateBonsaiPomodoro variant="floating" />
-      <PomodoroOverlay />
-      <FluctuateTutor />
-    </StudyProvider>
+    <ErrorBoundary>
+      <StudyProvider>
+        <LayoutShell>
+          <ActiveSectionRouter />
+        </LayoutShell>
+        <PdfSourceViewer />
+        <CommitmentPinModal />
+        <FloatingAgendaWidget />
+        <FloatingDailyLessonsDrawer />
+        <PomegranateBonsaiPomodoro variant="floating" />
+        <PomodoroOverlay />
+        <FluctuateTutor />
+      </StudyProvider>
+    </ErrorBoundary>
   );
 }

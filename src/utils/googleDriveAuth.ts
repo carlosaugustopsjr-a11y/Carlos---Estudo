@@ -26,8 +26,8 @@ export function isAuthorizedPersonalAccount(email?: string | null): boolean {
   return email.trim().toLowerCase() === AUTHORIZED_USER_EMAIL.toLowerCase();
 }
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-const auth = getAuth(app);
+export const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+export const auth = getAuth(app);
 
 const provider = new GoogleAuthProvider();
 for (const scope of SCOPES) {
@@ -296,7 +296,7 @@ export function initDriveAuth(
 
 export async function connectGoogleDrive(): Promise<{
   user: DriveAuthUser;
-  accessToken: string;
+  accessToken: string | null;
 }> {
   try {
     isSigningIn = true;
@@ -321,7 +321,7 @@ export async function connectGoogleDrive(): Promise<{
       if (code === 'auth/unauthorized-domain' || rawMsg.includes('auth/unauthorized-domain')) {
         const host = typeof window !== 'undefined' ? window.location.hostname : 'este domínio';
         throw new Error(
-          `Para sincronizar o Google Drive neste link, adicione o domínio "${host}" em Firebase Console → Authentication → Settings → Authorized domains.`
+          `Para conectar sua conta Google neste link, adicione o domínio "${host}" em Firebase Console → Authentication → Settings → Authorized domains.`
         );
       }
       throw popupErr;
@@ -338,15 +338,12 @@ export async function connectGoogleDrive(): Promise<{
     }
 
     const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error(
-        'Não foi possível obter a autorização de acesso ao Google Drive. Tente novamente e conceda as permissões solicitadas.'
-      );
+    if (credential?.accessToken) {
+      setInMemoryToken(credential.accessToken, 3500);
     }
-    setInMemoryToken(credential.accessToken, 3500);
     return {
       user: mapUser(result.user),
-      accessToken: credential.accessToken,
+      accessToken: credential?.accessToken ?? null,
     };
   } finally {
     isSigningIn = false;

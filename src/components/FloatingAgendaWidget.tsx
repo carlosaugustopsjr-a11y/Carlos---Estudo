@@ -61,7 +61,7 @@ export const FloatingAgendaWidget: React.FC = () => {
   };
 
   return (
-    <div className="fixed bottom-16 lg:bottom-6 left-4 z-30 max-w-sm">
+    <div className="fixed bottom-[calc(4.25rem+env(safe-area-inset-bottom))] lg:bottom-6 left-3 sm:left-4 z-30 max-w-[calc(100vw-8.5rem)] sm:max-w-sm">
       {/* Compact Trigger Chip */}
       {!expanded && (
         <button

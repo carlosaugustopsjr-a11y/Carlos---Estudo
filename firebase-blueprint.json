@@ -1,0 +1,241 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authorized student profile, XP/streak summary, and Master Gate root document for Câmara Quest 2027 cross-device cloud sync.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Immutable Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 5,
+          "maxLength": 254,
+          "description": "Verified personal email address (PII strictly isolated to owner)."
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the student."
+        },
+        "xp": {
+          "type": "number",
+          "description": "Accumulated official XP points."
+        },
+        "streakDays": {
+          "type": "number",
+          "description": "Current active study streak in days."
+        },
+        "longestStreak": {
+          "type": "number",
+          "description": "Longest recorded study streak in days."
+        },
+        "lastActiveDate": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32,
+          "description": "Last active date key (YYYY-MM-DD in America/Sao_Paulo) or empty string."
+        },
+        "activeLessonId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "Most recently opened lesson identifier."
+        },
+        "schemaVersion": {
+          "type": "number",
+          "description": "Application study state schema version."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable Firestore server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore server timestamp of latest profile sync."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "studentName",
+        "xp",
+        "streakDays",
+        "longestStreak",
+        "lastActiveDate",
+        "activeLessonId",
+        "schemaVersion",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StudyStateSection": {
+      "title": "StudyStateSection",
+      "description": "Partitioned native-map slice of StudyAppState (settings, progress, inaugural lesson, library catalog, flashcards, questions, annotations, essays/mistakes, audit/calendar) bounded well below Firestore's 1MB limit.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Immutable Firebase Auth UID of the owning student."
+        },
+        "sectionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "enum": [
+            "profile_settings",
+            "progress_logs",
+            "inaugural",
+            "library_catalog",
+            "flashcards",
+            "questions",
+            "annotations_notes",
+            "essays_mistakes",
+            "audit_calendar"
+          ],
+          "description": "Fixed section identifier matching the document ID."
+        },
+        "contentHash": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic fingerprint used to skip no-op Firestore writes."
+        },
+        "payload": {
+          "type": "object",
+          "description": "Native Firestore Map storing structured state fields for this slice (never JSON-stringified)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable Firestore server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore server timestamp of latest section update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "sectionId",
+        "contentHash",
+        "payload",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StudyLesson": {
+      "title": "StudyLesson",
+      "description": "Individual lesson document storing full chapters, Prof. Caio Mendes didactic rewrites, glossary, mind map, active recall prompts, and source references as native Firestore Maps and Lists.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Immutable Firebase Auth UID of the owning student."
+        },
+        "lessonId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Sanitized immutable Firestore document ID matching the path wildcard."
+        },
+        "subjectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Discipline identifier for this lesson."
+        },
+        "origin": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "enum": [
+            "demonstracao",
+            "usuario",
+            "ia_aguardando_auditoria",
+            "auditado"
+          ],
+          "description": "Provenance origin of the lesson."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Human-readable lesson title."
+        },
+        "contentHash": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic fingerprint used for incremental per-lesson syncing."
+        },
+        "lessonData": {
+          "type": "object",
+          "description": "Native Firestore Map storing the full structured Lesson object."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable Firestore server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore server timestamp of latest lesson sync."
+        }
+      },
+      "required": [
+        "ownerId",
+        "lessonId",
+        "subjectId",
+        "origin",
+        "title",
+        "contentHash",
+        "lessonData",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Master Gate root document per authorized student holding PII (email) and high-level progress summary."
+    },
+    "/users/{userId}/state/{sectionId}": {
+      "schema": {
+        "$ref": "#/entities/StudyStateSection"
+      },
+      "description": "Partitioned study state slices (settings, logs, Aula 00, library catalog, flashcards, questions, highlights, essays, calendar)."
+    },
+    "/users/{userId}/lessons/{lessonId}": {
+      "schema": {
+        "$ref": "#/entities/StudyLesson"
+      },
+      "description": "Per-lesson native documents synced incrementally across MacBook, iMac, iPhone, and iPad."
+    }
+  }
+}
