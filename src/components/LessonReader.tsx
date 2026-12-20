@@ -10,9 +10,12 @@ import {
   EyeOff,
   FileText,
   Highlighter,
+  ListChecks,
   RefreshCw,
   Repeat,
   RotateCcw,
+  ShieldAlert,
+  Sparkles,
   Square,
   StickyNote,
   Volume2,
@@ -88,6 +91,10 @@ export const LessonReader: React.FC<{
     deletePdfAnnotation,
     askFluctuateFromSelection,
     rebuildLessonTextFromPdf,
+    rewriteChapterWithGemini,
+    rewriteLessonWithGemini,
+    rewritingLessonProgress,
+    offlineMode,
   } = useStudy();
 
   const progress = state.lessonProgress[lesson.id];
@@ -96,12 +103,23 @@ export const LessonReader: React.FC<{
   const [showQuickNotes, setShowQuickNotes] = useState(false);
   const [smartBoldingEnabled, setSmartBoldingEnabled] = useState(true);
   const [rebuildingFromPdf, setRebuildingFromPdf] = useState(false);
+  const [rewritingChapterId, setRewritingChapterId] = useState<string | null>(null);
   const autoRebuiltLessonIdsRef = useRef<Set<string>>(new Set());
+  const autoRewrittenLessonIdsRef = useRef<Set<string>>(new Set());
+
+  const isRewritingThisLesson = rewritingLessonProgress?.lessonId === lesson.id;
+  const pendingRewriteCount = lesson.chapters.filter(
+    (ch) => (ch.didacticRewriteVersion ?? 0) < 1
+  ).length;
+  const hasAnyRewrittenChapter = lesson.chapters.some(
+    (ch) => (ch.didacticRewriteVersion ?? 0) >= 1
+  );
 
   // Automatically upgrade legacy PDF lessons (built before lossless geometric extraction)
-  // directly from the real PDF in Google Drive / cache so missing words ("art. 58", short phrases) are restored!
+  // directly from the real PDF in Google Drive / cache — only BEFORE didactic rewriting!
   useEffect(() => {
     if (!lesson.sourceDocumentId) return;
+    if (hasAnyRewrittenChapter) return;
     const needsUpgrade =
       (lesson.textFormatVersion ?? 0) < 3 ||
       lesson.chapters.some((ch) =>
@@ -125,7 +143,32 @@ export const LessonReader: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [lesson.id, lesson.sourceDocumentId, lesson.textFormatVersion, lesson.chapters, rebuildLessonTextFromPdf]);
+  }, [
+    lesson.id,
+    lesson.sourceDocumentId,
+    lesson.textFormatVersion,
+    lesson.chapters,
+    hasAnyRewrittenChapter,
+    rebuildLessonTextFromPdf,
+  ]);
+
+  // Automatically rewrite chapters into fresh, practical, agile TDAH-friendly prose on open
+  useEffect(() => {
+    if (activeLessonStage !== 'teoria') return;
+    if (offlineMode || rebuildingFromPdf) return;
+    if (pendingRewriteCount === 0) return;
+    if (autoRewrittenLessonIdsRef.current.has(lesson.id)) return;
+
+    autoRewrittenLessonIdsRef.current.add(lesson.id);
+    void rewriteLessonWithGemini(lesson.id, { silent: true });
+  }, [
+    activeLessonStage,
+    offlineMode,
+    rebuildingFromPdf,
+    pendingRewriteCount,
+    lesson.id,
+    rewriteLessonWithGemini,
+  ]);
 
   // Mouse-selection inline highlight toolbar + click-to-edit annotation popover
   const theoryContainerRef = useRef<HTMLDivElement | null>(null);
@@ -433,69 +476,71 @@ export const LessonReader: React.FC<{
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setShowQuickNotes((v) => !v)}
-            className={`px-3.5 py-2 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
-              showQuickNotes
-                ? 'bg-[#E9DFF8] dark:bg-[#2D2340] border-[#C9B3EC] dark:border-[#49376B] text-[#4C3575] dark:text-[#D5C3F5]'
-                : 'border-[#E5E7F0] dark:border-[#2C3044] bg-white dark:bg-[#1A1C28] hover:border-[#9674C4]'
-            }`}
-          >
-            <StickyNote className="w-3.5 h-3.5" />
-            <span>Minhas anotações</span>
-            {lessonNotes.length > 0 && (
-              <span className="font-mono tabular-nums text-[11px] text-[#7B58AD] dark:text-[#C5AEED]">
-                ({lessonNotes.length})
-              </span>
-            )}
-          </button>
-
-          {lesson.sourceDocumentId && (
+        {!state.pomodoro.distractionFree && (
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                const matchedDoc = state.libraryDocuments.find(
-                  (d) => d.id === lesson.sourceDocumentId
-                );
-                const pageMatch = lesson.sourcePageRange?.match(/\d+/);
-                openPdfDocument({
-                  documentId: lesson.sourceDocumentId!,
-                  driveFileId: matchedDoc?.driveFileId,
-                  fileName: lesson.sourceFileName ?? matchedDoc?.fileName ?? lesson.title,
-                  pageNumber: pageMatch ? Number(pageMatch[0]) : 1,
-                  chapterOrSection: lesson.title,
-                  subjectId: lesson.subjectId,
-                  lessonId: lesson.id,
-                  sourceKind: 'pdf_curso',
-                });
-              }}
-              className="px-3.5 py-2 rounded-xl border border-[#D5C3F0] dark:border-[#49376B] bg-[#E9DFF8]/45 dark:bg-[#2D2340] text-xs font-medium text-[#4C3575] dark:text-[#D5C3F5] inline-flex items-center gap-1.5 whitespace-nowrap hover:bg-[#E9DFF8]/80"
+              onClick={() => setShowQuickNotes((v) => !v)}
+              className={`px-3.5 py-2 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                showQuickNotes
+                  ? 'bg-[#E9DFF8] dark:bg-[#2D2340] border-[#C9B3EC] dark:border-[#49376B] text-[#4C3575] dark:text-[#D5C3F5]'
+                  : 'border-[#E5E7F0] dark:border-[#2C3044] bg-white dark:bg-[#1A1C28] hover:border-[#9674C4]'
+              }`}
             >
-              <FileText className="w-3.5 h-3.5" />
-              <span>Abrir PDF fonte</span>
+              <StickyNote className="w-3.5 h-3.5" />
+              <span>Minhas anotações</span>
+              {lessonNotes.length > 0 && (
+                <span className="font-mono tabular-nums text-[11px] text-[#7B58AD] dark:text-[#C5AEED]">
+                  ({lessonNotes.length})
+                </span>
+              )}
             </button>
-          )}
 
-          <button
-            type="button"
-            onClick={() => setDistractionFree(!state.pomodoro.distractionFree)}
-            className="px-3.5 py-2 rounded-xl border border-[#E5E7F0] dark:border-[#2C3044] bg-white dark:bg-[#1A1C28] text-xs font-medium inline-flex items-center gap-2 hover:border-[#9674C4] whitespace-nowrap"
-          >
-            {state.pomodoro.distractionFree ? (
-              <>
-                <Eye className="w-3.5 h-3.5" />
-                <span>Mostrar navegação</span>
-              </>
-            ) : (
-              <>
-                <EyeOff className="w-3.5 h-3.5" />
-                <span>Leitura sem distrações</span>
-              </>
+            {lesson.sourceDocumentId && (
+              <button
+                type="button"
+                onClick={() => {
+                  const matchedDoc = state.libraryDocuments.find(
+                    (d) => d.id === lesson.sourceDocumentId
+                  );
+                  const pageMatch = lesson.sourcePageRange?.match(/\d+/);
+                  openPdfDocument({
+                    documentId: lesson.sourceDocumentId!,
+                    driveFileId: matchedDoc?.driveFileId,
+                    fileName: lesson.sourceFileName ?? matchedDoc?.fileName ?? lesson.title,
+                    pageNumber: pageMatch ? Number(pageMatch[0]) : 1,
+                    chapterOrSection: lesson.title,
+                    subjectId: lesson.subjectId,
+                    lessonId: lesson.id,
+                    sourceKind: 'pdf_curso',
+                  });
+                }}
+                className="px-3.5 py-2 rounded-xl border border-[#D5C3F0] dark:border-[#49376B] bg-[#E9DFF8]/45 dark:bg-[#2D2340] text-xs font-medium text-[#4C3575] dark:text-[#D5C3F5] inline-flex items-center gap-1.5 whitespace-nowrap hover:bg-[#E9DFF8]/80"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>Abrir PDF fonte</span>
+              </button>
             )}
-          </button>
-        </div>
+
+            <button
+              type="button"
+              onClick={() => setDistractionFree(!state.pomodoro.distractionFree)}
+              className="px-3.5 py-2 rounded-xl border border-[#E5E7F0] dark:border-[#2C3044] bg-white dark:bg-[#1A1C28] text-xs font-medium inline-flex items-center gap-2 hover:border-[#9674C4] whitespace-nowrap"
+            >
+              {state.pomodoro.distractionFree ? (
+                <>
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Mostrar navegação</span>
+                </>
+              ) : (
+                <>
+                  <EyeOff className="w-3.5 h-3.5" />
+                  <span>Leitura sem distrações</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Quick Inline Personal Notes Panel (Effortless access while studying) */}
@@ -687,9 +732,41 @@ export const LessonReader: React.FC<{
                 <div className="rounded-2xl bg-[#E9DFF8]/65 dark:bg-[#2D2340]/75 border border-[#C9B3EC] dark:border-[#49376B] px-5 py-3 flex items-center gap-3 text-xs sm:text-sm text-[#3F2B63] dark:text-[#DFD0FA]">
                   <RefreshCw className="w-4 h-4 animate-spin shrink-0 text-[#7B58AD] dark:text-[#C5AEED]" />
                   <span>
-                    Restaurando o texto completo desta aula direto do PDF original (costurando
-                    parágrafos, recuperando trechos e removendo rodapés)…
+                    Preparando o conteúdo-base direto do PDF original antes da reescrita didática…
                   </span>
+                </div>
+              )}
+
+              {/* Live Didactic Rewriter Progress Banner */}
+              {isRewritingThisLesson && rewritingLessonProgress && (
+                <div className="rounded-2xl bg-[#E9DFF8]/55 dark:bg-[#2D2340]/75 border border-[#C9B3EC] dark:border-[#49376B] px-5 py-3.5 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm text-[#3F2B63] dark:text-[#DFD0FA]">
+                    <span className="inline-flex items-center gap-2 font-medium">
+                      <Sparkles className="w-4 h-4 text-[#7B58AD] dark:text-[#C5AEED] animate-pulse shrink-0" />
+                      <span>
+                        Reescrevendo a aula em linguagem nova, prática e gostosa de ler (
+                        {rewritingLessonProgress.completed}/{rewritingLessonProgress.total} capítulos)
+                      </span>
+                    </span>
+                    <span className="text-[11px] opacity-80 truncate max-w-[260px]">
+                      {rewritingLessonProgress.currentChapterTitle}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-white/80 dark:bg-[#1A1C28] overflow-hidden">
+                    <div
+                      className="h-full bg-[#9674C4] transition-all duration-500"
+                      style={{
+                        width: `${Math.max(
+                          8,
+                          Math.round(
+                            (rewritingLessonProgress.completed /
+                              Math.max(1, rewritingLessonProgress.total)) *
+                              100
+                          )
+                        )}%`,
+                      }}
+                    />
+                  </div>
                 </div>
               )}
 
@@ -715,26 +792,31 @@ export const LessonReader: React.FC<{
                     <span>Negrito guiado</span>
                   </button>
 
-                  {lesson.sourceDocumentId && (
+                  {!offlineMode && (
                     <button
                       type="button"
-                      disabled={rebuildingFromPdf}
-                      onClick={() => {
-                        setRebuildingFromPdf(true);
-                        void rebuildLessonTextFromPdf(lesson.id, {
-                          forceReextractPdf: true,
+                      disabled={isRewritingThisLesson || rebuildingFromPdf}
+                      onClick={() =>
+                        void rewriteLessonWithGemini(lesson.id, {
                           silent: false,
-                        }).finally(() => setRebuildingFromPdf(false));
-                      }}
-                      title="Reextrai e organiza o texto integral diretamente do PDF original no Drive, mantendo todo seu progresso e grifos"
-                      className="px-3 py-1.5 rounded-lg border border-[#E5E7F0] dark:border-[#2C3044] hover:border-[#C9B3EC] text-xs font-medium text-[#525D73] dark:text-[#B8C0D6] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60"
+                          forceAll: pendingRewriteCount === 0,
+                        })
+                      }
+                      title="Reescreve os capítulos em texto novo, prático e direto ao ponto (sem copiar do PDF)"
+                      className="px-3 py-1.5 rounded-lg border border-[#C9B3EC] dark:border-[#49376B] bg-[#E9DFF8]/55 dark:bg-[#2D2340] hover:bg-[#E9DFF8] text-xs font-medium text-[#4C3575] dark:text-[#D5C3F5] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60"
                     >
-                      <RefreshCw
+                      <Sparkles
                         className={`w-3.5 h-3.5 text-[#7B58AD] dark:text-[#C5AEED] ${
-                          rebuildingFromPdf ? 'animate-spin' : ''
+                          isRewritingThisLesson ? 'animate-pulse' : ''
                         }`}
                       />
-                      <span>{rebuildingFromPdf ? 'Restaurando…' : 'Reorganizar do PDF'}</span>
+                      <span>
+                        {isRewritingThisLesson
+                          ? 'Reescrevendo…'
+                          : pendingRewriteCount > 0
+                          ? `Reescrever aula (${pendingRewriteCount})`
+                          : 'Reescrever de novo'}
+                      </span>
                     </button>
                   )}
 
@@ -883,30 +965,75 @@ export const LessonReader: React.FC<{
                       <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[#E5E7F0] dark:border-[#2C3044]">
                         <div>
                           <p className="text-xs font-medium text-[#7B58AD] dark:text-[#C5AEED]">
-                            Capítulo {chapter.number} · ~{chapter.estimatedMinutes} min · Selecione texto para grifar
+                            Capítulo {chapter.number} · ~{chapter.estimatedMinutes} min
+                            {(chapter.didacticRewriteVersion ?? 0) >= 1
+                              ? ' · Texto didático'
+                              : ' · Selecione texto para grifar'}
                           </p>
                           <h3 className="text-lg sm:text-xl font-semibold mt-1 leading-snug">
                             {cleanRawPdfText(chapter.title)}
                           </h3>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            speakChapterText(
-                              `${chapter.title}. ${structuredBlocks
-                                .map((b) => (b.items ? b.items.join('. ') : b.text ?? ''))
-                                .join(' ')}`
-                            )
-                          }
-                          className="text-xs font-medium text-[#697386] dark:text-[#A1A8BD] hover:text-[#9674C4] inline-flex items-center gap-1"
-                        >
-                          <Volume2 className="w-3.5 h-3.5" />
-                          <span>Ouvir capítulo</span>
-                        </button>
+                        <div className="flex items-center gap-3">
+                          {!offlineMode && (
+                            <button
+                              type="button"
+                              disabled={
+                                rewritingChapterId === chapter.id || isRewritingThisLesson
+                              }
+                              onClick={() => {
+                                setRewritingChapterId(chapter.id);
+                                void rewriteChapterWithGemini(lesson.id, chapter.id, {
+                                  silent: false,
+                                  force: true,
+                                }).finally(() => setRewritingChapterId(null));
+                              }}
+                              title="Reescrever este capítulo em linguagem nova, prática e direta ao ponto"
+                              className="text-xs font-medium text-[#7B58AD] dark:text-[#C5AEED] hover:underline inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Sparkles
+                                className={`w-3.5 h-3.5 ${
+                                  rewritingChapterId === chapter.id ? 'animate-pulse' : ''
+                                }`}
+                              />
+                              <span>
+                                {rewritingChapterId === chapter.id
+                                  ? 'Reescrevendo…'
+                                  : 'Reescrever'}
+                              </span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              speakChapterText(
+                                `${chapter.title}. ${structuredBlocks
+                                  .map((b) => (b.items ? b.items.join('. ') : b.text ?? ''))
+                                  .join(' ')}`
+                              )
+                            }
+                            className="text-xs font-medium text-[#697386] dark:text-[#A1A8BD] hover:text-[#9674C4] inline-flex items-center gap-1"
+                          >
+                            <Volume2 className="w-3.5 h-3.5" />
+                            <span>Ouvir capítulo</span>
+                          </button>
+                        </div>
                       </div>
 
-                      {/* TDAH-Friendly Quick Orientation Map before reading */}
-                      {cleanKeyHighlights.length > 0 && (
+                      {/* Didactic Summary Lead ("Ideia central em 10 segundos") */}
+                      {chapter.didacticSummaryLead && (
+                        <div className="rounded-2xl bg-[#E9DFF8]/45 dark:bg-[#241E36] border border-[#D5C3F0] dark:border-[#3E325D] px-4 py-3.5 space-y-1">
+                          <p className="text-[11px] font-semibold uppercase tracking-wide text-[#6E4EA0] dark:text-[#C5AEED]">
+                            Ideia central em 10 segundos
+                          </p>
+                          <p className="text-sm leading-relaxed text-[#252638] dark:text-[#F1F2F8] font-medium">
+                            {chapter.didacticSummaryLead}
+                          </p>
+                        </div>
+                      )}
+
+                      {/* TDAH-Friendly Quick Orientation Map before reading (shown when no didactic lead yet) */}
+                      {!chapter.didacticSummaryLead && cleanKeyHighlights.length > 0 && (
                         <div className="rounded-2xl bg-[#F8F9FC] dark:bg-[#12131C] border border-[#E5E7F0] dark:border-[#2C3044] p-4 space-y-2">
                           <p className="text-xs font-semibold text-[#7B58AD] dark:text-[#C5AEED] flex items-center gap-1.5">
                             <Compass className="w-3.5 h-3.5" />
@@ -1043,6 +1170,41 @@ export const LessonReader: React.FC<{
                           );
                         })}
                       </div>
+
+                      {/* Cebraspe Classic Watchout from Didactic Rewrite */}
+                      {chapter.didacticWatchout && (
+                        <div className="rounded-2xl bg-[#F8DFE7]/55 dark:bg-[#331E29] border border-[#EABCCB] dark:border-[#5D3345] px-4 py-3.5 flex items-start gap-3">
+                          <ShieldAlert className="w-4 h-4 text-[#9E3254] dark:text-[#F3B0C4] shrink-0 mt-0.5" />
+                          <div className="space-y-0.5">
+                            <p className="text-xs font-semibold text-[#7D2440] dark:text-[#F3B0C4]">
+                              Pegadinha clássica do Cebraspe
+                            </p>
+                            <p className="text-sm leading-relaxed text-[#3B232E] dark:text-[#F5DCE4]">
+                              {chapter.didacticWatchout}
+                            </p>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Quick 15-second Takeaways ("Leve para a prova") */}
+                      {chapter.didacticTakeaways && chapter.didacticTakeaways.length > 0 && (
+                        <div className="rounded-2xl bg-[#D9F2E5]/45 dark:bg-[#172B24] border border-[#B2E1CA] dark:border-[#2A5344] px-4 py-3.5 space-y-2">
+                          <p className="text-xs font-semibold text-[#1D5C3E] dark:text-[#98E2BD] flex items-center gap-1.5">
+                            <ListChecks className="w-4 h-4 shrink-0" />
+                            <span>Leve para a prova · Revisão em 15 segundos</span>
+                          </p>
+                          <ul className="space-y-1.5 text-sm leading-relaxed text-[#1F3A2D] dark:text-[#D9F2E5]">
+                            {chapter.didacticTakeaways.map((item, tIdx) => (
+                              <li key={tIdx} className="flex items-start gap-2">
+                                <span className="text-[#2E855E] dark:text-[#7AD3A8] font-bold mt-0.5">
+                                  ✓
+                                </span>
+                                <span>{item}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
 
                       {/* Interactive Diagram if present */}
                       {chapter.includeInteractiveDiagram && (

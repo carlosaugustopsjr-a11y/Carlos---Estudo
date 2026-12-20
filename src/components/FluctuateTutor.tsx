@@ -185,6 +185,10 @@ export const FluctuateTutor: React.FC = () => {
     });
   };
 
+  if (state.pomodoro.distractionFree && !open) {
+    return null;
+  }
+
   return (
     <>
       {/* Floating Fluctuate Trigger Button */}

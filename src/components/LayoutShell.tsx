@@ -9,18 +9,17 @@ import {
   CheckSquare,
   ChevronLeft,
   ChevronRight,
-  Cloud,
   CloudOff,
   Compass,
+  Eye,
+  EyeOff,
   FileCheck2,
   FolderOpen,
   GraduationCap,
   Layers,
-  Loader2,
   Menu,
   Moon,
   PenTool,
-  RefreshCw,
   RotateCcw,
   Settings,
   StickyNote,
@@ -80,14 +79,6 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     setDistractionFree,
     offlineMode,
     toggleOfflineMode,
-    isSessionAuthorized,
-    driveConnected,
-    driveRememberedEmail,
-    driveAuthLoading,
-    driveSyncing,
-    cloudSyncStatus,
-    connectDriveAccount,
-    syncNowToDriveCloud,
     offlineSubjectPacks,
     toasts,
     dismissToast,
@@ -312,104 +303,85 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               <span className="font-semibold text-[#252638] dark:text-[#F1F2F8] truncate">
                 {currentNav.label}
               </span>
-              {isDistractionFree && (
-                <>
-                  <span className="text-[#697386] dark:text-[#A1A8BD]" aria-hidden="true">
-                    ·
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setDistractionFree(false)}
-                    className="text-xs font-medium text-[#7B58AD] dark:text-[#C5AEED] hover:underline whitespace-nowrap"
-                  >
-                    Sair do modo leitura sem distrações
-                  </button>
-                </>
-              )}
             </div>
           </div>
 
-          {/* Right Functional Controls: Install + Drive Cloud Sync + Offline Mode Toggle + Pomodoro + Theme */}
+          {/* Right Functional Controls: Distraction-Free Focus + Tools (hidden in focus mode) + Theme */}
           <div className="flex items-center gap-2 shrink-0">
-            <PWAInstallButton />
-            {/* Always-on Google Drive Sync / Reconnect button (when Online) */}
-            {!offlineMode && (
-              driveConnected ? (
-                <button
-                  type="button"
-                  onClick={() => void syncNowToDriveCloud()}
-                  disabled={driveSyncing || cloudSyncStatus === 'syncing'}
-                  title="Caches salvos no seu Google Drive · Clique para sincronizar agora"
-                  className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[#C6E8D6] dark:border-[#2A5344] bg-[#D9F2E5]/60 dark:bg-[#183029] text-[#1D5C3E] dark:text-[#98E2BD] text-xs font-medium hover:bg-[#D9F2E5] transition-colors whitespace-nowrap"
-                >
-                  {driveSyncing || cloudSyncStatus === 'syncing' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  ) : (
-                    <Cloud className="w-3.5 h-3.5 shrink-0" />
-                  )}
-                  <span>
-                    {driveSyncing || cloudSyncStatus === 'syncing'
-                      ? 'Sincronizando Drive...'
-                      : 'Drive sincronizado'}
-                  </span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void connectDriveAccount()}
-                  disabled={driveAuthLoading}
-                  title="Sincronizar biblioteca e progresso com o Google Drive"
-                  className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[#E5E7F0] dark:border-[#2C3044] bg-white dark:bg-[#1A1C28] text-[#4F5A70] dark:text-[#B9C5DA] text-xs font-medium hover:border-[#9674C4] hover:text-[#252638] dark:hover:text-[#F1F2F8] transition-colors whitespace-nowrap"
-                >
-                  {driveAuthLoading ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  ) : (
-                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-                  )}
-                  <span>Sincronizar Drive</span>
-                </button>
-              )
-            )}
-
-            {/* Header Offline Mode Toggle Button */}
+            {/* Distraction-Free Focus Toggle directly in fixed header */}
             <button
               type="button"
-              onClick={() => void toggleOfflineMode()}
-              aria-pressed={offlineMode}
+              onClick={() => setDistractionFree(!isDistractionFree)}
+              aria-pressed={isDistractionFree}
               title={
-                offlineMode
-                  ? `Modo offline ativo (${offlinePacksCount} disciplina(s) baixada(s)). Clique para voltar online e sincronizar com o Google Drive.`
-                  : `Alternar para o Modo offline (${offlinePacksCount} disciplina(s) baixada(s) no aparelho)`
+                isDistractionFree
+                  ? 'Sair do modo sem distrações e mostrar menus novamente'
+                  : 'Ocultar menus e botões extras para deixar na tela apenas o que você está estudando'
               }
               className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
-                offlineMode
-                  ? 'bg-[#F5E8BB] dark:bg-[#332B19] border-[#DFC67A] dark:border-[#5D4D28] text-[#5B4716] dark:text-[#F0D890]'
+                isDistractionFree
+                  ? 'bg-[#9674C4] border-[#9674C4] text-white hover:bg-[#815EB2]'
                   : 'bg-white dark:bg-[#1A1C28] border-[#E5E7F0] dark:border-[#2C3044] text-[#4F5A70] dark:text-[#B9C5DA] hover:border-[#9674C4] hover:text-[#252638] dark:hover:text-[#F1F2F8]'
               }`}
             >
-              {offlineMode ? (
-                <WifiOff className="w-3.5 h-3.5 shrink-0" />
+              {isDistractionFree ? (
+                <>
+                  <Eye className="w-3.5 h-3.5 shrink-0" />
+                  <span>Sair do foco</span>
+                </>
               ) : (
-                <CloudOff className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span className="hidden xs:inline sm:inline">
-                {offlineMode ? 'Modo offline' : 'Usar offline'}
-              </span>
-              {offlinePacksCount > 0 && (
-                <span className="font-mono text-[10px] tabular-nums opacity-80">
-                  ({offlinePacksCount})
-                </span>
+                <>
+                  <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">Sem distrações</span>
+                </>
               )}
             </button>
 
-            {/* Fixed-header Terms Dictionary (by subject, A–Z rail + search) */}
-            <TermsDictionaryControl />
+            {!isDistractionFree && (
+              <>
+                <PWAInstallButton />
 
-            {/* Study Soundscapes (Scientific TDAH + Nature/Rain/Garden/Cafe/Bookstore) */}
-            <AdhdSoundControl />
+                {/* Header Offline Mode Toggle Button */}
+                <button
+                  type="button"
+                  onClick={() => void toggleOfflineMode()}
+                  aria-pressed={offlineMode}
+                  title={
+                    offlineMode
+                      ? `Modo offline ativo (${offlinePacksCount} disciplina(s) baixada(s)). Clique para voltar online e sincronizar em segundo plano.`
+                      : `Alternar para o Modo offline (${offlinePacksCount} disciplina(s) baixada(s) no aparelho)`
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+                    offlineMode
+                      ? 'bg-[#F5E8BB] dark:bg-[#332B19] border-[#DFC67A] dark:border-[#5D4D28] text-[#5B4716] dark:text-[#F0D890]'
+                      : 'bg-white dark:bg-[#1A1C28] border-[#E5E7F0] dark:border-[#2C3044] text-[#4F5A70] dark:text-[#B9C5DA] hover:border-[#9674C4] hover:text-[#252638] dark:hover:text-[#F1F2F8]'
+                  }`}
+                >
+                  {offlineMode ? (
+                    <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="hidden xs:inline sm:inline">
+                    {offlineMode ? 'Modo offline' : 'Usar offline'}
+                  </span>
+                  {offlinePacksCount > 0 && (
+                    <span className="font-mono text-[10px] tabular-nums opacity-80">
+                      ({offlinePacksCount})
+                    </span>
+                  )}
+                </button>
 
-            {/* 10-Min Guided Meditation Soundscapes right next to Study Sounds */}
-            <MeditationControl />
+                {/* Fixed-header Terms Dictionary (by subject, A–Z rail + search) */}
+                <TermsDictionaryControl />
+
+                {/* Study Soundscapes (Scientific TDAH + Nature/Rain/Garden/Cafe/Bookstore) */}
+                <AdhdSoundControl />
+
+                {/* 10-Min Guided Meditation Soundscapes right next to Study Sounds */}
+                <MeditationControl />
+              </>
+            )}
 
             <button
               type="button"

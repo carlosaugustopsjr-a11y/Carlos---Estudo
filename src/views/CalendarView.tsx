@@ -10,7 +10,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useStudy } from '../context/StudyContext';
-import { EXCEPTION_TYPE_LABELS } from '../utils/commitment';
+import { EXCEPTION_TYPE_LABELS, isWeekendDateKey } from '../utils/commitment';
 import {
   EXAM_DATE,
   formatDatePtBr,
@@ -98,20 +98,31 @@ export const CalendarView: React.FC = () => {
         </div>
       </div>
 
-      {/* Reagendamento combinado 18 + 19 dez */}
+      {/* Finais de semana livres + aulas de 18 e 19 passadas para domingo (20/12) */}
       <div className="rounded-2xl bg-[#D9F2E5]/55 dark:bg-[#183029]/80 border border-[#B0E0C8] dark:border-[#2A5344] px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-[#1E5C3E] dark:text-[#A3E4C3]">
         <div className="flex items-start gap-2.5">
           <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
           <div>
             <p className="font-semibold">
-              Cronograma atualizado · 18 e 19 de dezembro abertos juntos (sem penalidade)
+              Todos os finais de semana livres sem penalidade · Aulas de 18 e 19/12 reunidas em 20/12
             </p>
             <p className="mt-0.5 opacity-90">
-              Hoje (18/12) e amanhã (19/12) estão protegidos no Modo compromisso para você concluir a meta dos dois dias amanhã sem perda de XP nem bloqueios.
+              Sábados e domingos estão sempre protegidos no Modo compromisso (zero perda de XP). As aulas dos dias 18 e 19 foram organizadas para domingo (20/12) para você concluir com tranquilidade.
             </p>
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setSelectedDateKey('2026-12-20')}
+            className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
+              selectedDateKey === '2026-12-20'
+                ? 'bg-[#2E855E] text-white border-[#2E855E]'
+                : 'bg-white/80 dark:bg-[#12131C]/60 border-[#A3D9BE] dark:border-[#2A5344] hover:border-[#2E855E]'
+            }`}
+          >
+            Ver 20 dez (Aulas 18+19)
+          </button>
           <button
             type="button"
             onClick={() => setSelectedDateKey('2026-12-18')}
@@ -121,7 +132,7 @@ export const CalendarView: React.FC = () => {
                 : 'bg-white/80 dark:bg-[#12131C]/60 border-[#A3D9BE] dark:border-[#2A5344] hover:border-[#2E855E]'
             }`}
           >
-            Ver 18 dez
+            18 dez
           </button>
           <button
             type="button"
@@ -132,7 +143,7 @@ export const CalendarView: React.FC = () => {
                 : 'bg-white/80 dark:bg-[#12131C]/60 border-[#A3D9BE] dark:border-[#2A5344] hover:border-[#2E855E]'
             }`}
           >
-            Ver 19 dez (Mutirão)
+            19 dez
           </button>
         </div>
       </div>
@@ -190,16 +201,21 @@ export const CalendarView: React.FC = () => {
               const dayNum = day.dateKey.slice(8, 10);
               const monthAbbr = day.dateKey.startsWith('2026-12') ? 'dez' : 'jan';
 
-              const hasException = (state.commitment?.exceptions ?? []).some(
-                (e) => e.dateKey === day.dateKey
-              );
+              const isWeekend = isWeekendDateKey(day.dateKey);
+              const hasException =
+                isWeekend ||
+                (state.commitment?.exceptions ?? []).some(
+                  (e) => e.dateKey === day.dateKey
+                );
 
               let bottomLabel = `${Math.round(day.totalBudgetMinutes / 60)}h`;
               if (day.isExamDay) bottomLabel = 'PROVA';
               else if (day.isRestDay) bottomLabel = 'Descanso';
               else if (day.isPrepDay) bottomLabel = isToday ? 'Hoje · Prep' : 'Prep';
-              else if (day.dateKey === '2026-12-18') bottomLabel = '18+19 · Livre';
-              else if (day.dateKey === '2026-12-19') bottomLabel = 'Mutirão 18+19';
+              else if (day.dateKey === '2026-12-20') bottomLabel = 'Livre · 18+19';
+              else if (day.dateKey === '2026-12-18' || day.dateKey === '2026-12-19')
+                bottomLabel = 'Passou p/ 20';
+              else if (isWeekend) bottomLabel = 'FDS Livre';
               else if (hasException) bottomLabel = 'Protegido';
               else if (day.dateKey === STUDY_START_DATE)
                 bottomLabel = isToday

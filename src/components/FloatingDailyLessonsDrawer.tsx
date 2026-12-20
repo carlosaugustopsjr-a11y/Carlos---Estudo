@@ -87,18 +87,28 @@ export const FloatingDailyLessonsDrawer: React.FC = () => {
       return [] as Array<{ lesson: Lesson; isDirectSlot: boolean; fromCombinedDec18?: boolean }>;
     }
 
+    const isDec20Catchup = selectedDay.dateKey === '2026-12-20';
     const isDec19Combined = selectedDay.dateKey === '2026-12-19';
     const targetDateKeys = new Set<string>(
-      isDec19Combined ? ['2026-12-18', '2026-12-19'] : [selectedDay.dateKey]
+      isDec20Catchup
+        ? ['2026-12-18', '2026-12-19', '2026-12-20']
+        : isDec19Combined
+        ? ['2026-12-18', '2026-12-19']
+        : [selectedDay.dateKey]
     );
 
-    const dec18Plan = isDec19Combined
-      ? studyDays.find((d) => d.dateKey === '2026-12-18')
+    const dec18Plan =
+      isDec20Catchup || isDec19Combined
+        ? studyDays.find((d) => d.dateKey === '2026-12-18')
+        : undefined;
+    const dec19Plan = isDec20Catchup
+      ? studyDays.find((d) => d.dateKey === '2026-12-19')
       : undefined;
 
     const subjectOrderIds = Array.from(
       new Set([
         ...(dec18Plan ? dec18Plan.subjects.map((s) => s.id) : []),
+        ...(dec19Plan ? dec19Plan.subjects.map((s) => s.id) : []),
         ...selectedDay.subjects.map((s) => s.id),
       ])
     );
@@ -130,7 +140,10 @@ export const FloatingDailyLessonsDrawer: React.FC = () => {
         lesson,
         isDirectSlot: true,
         fromCombinedDec18:
-          isDec19Combined && lessonScheduleMap[lesson.id]?.scheduledDateKey === '2026-12-18',
+          (isDec20Catchup &&
+            (lessonScheduleMap[lesson.id]?.scheduledDateKey === '2026-12-18' ||
+              lessonScheduleMap[lesson.id]?.scheduledDateKey === '2026-12-19')) ||
+          (isDec19Combined && lessonScheduleMap[lesson.id]?.scheduledDateKey === '2026-12-18'),
       }));
 
     // 2. Ensure every prioritized discipline of the day has at least one concrete lesson listed
@@ -151,9 +164,14 @@ export const FloatingDailyLessonsDrawer: React.FC = () => {
           lesson: nextUnfinished,
           isDirectSlot: false,
           fromCombinedDec18:
-            isDec19Combined &&
-            Boolean(dec18Plan?.subjects.some((s) => s.id === sid)) &&
-            !selectedDay.subjects.some((s) => s.id === sid),
+            (isDec20Catchup &&
+              Boolean(
+                dec18Plan?.subjects.some((s) => s.id === sid) ||
+                  dec19Plan?.subjects.some((s) => s.id === sid)
+              )) ||
+            (isDec19Combined &&
+              Boolean(dec18Plan?.subjects.some((s) => s.id === sid)) &&
+              !selectedDay.subjects.some((s) => s.id === sid)),
         });
       }
     }
@@ -176,7 +194,7 @@ export const FloatingDailyLessonsDrawer: React.FC = () => {
   );
 
   // Keep screen unobstructed during fullscreen Pomodoro or open PDF side viewer
-  if (state.pomodoro.fullscreenOpen || pdfViewerRequest) {
+  if (state.pomodoro.fullscreenOpen || state.pomodoro.distractionFree || pdfViewerRequest) {
     return null;
   }
 

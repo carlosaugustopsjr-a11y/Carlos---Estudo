@@ -14,11 +14,17 @@ import {
   addDaysToDateKey,
   EXAM_DATE,
   formatDatePtBr,
+  parseDateKey,
   PREP_DAY_DATE,
   REST_DAY_DATE,
   STUDY_START_DATE,
   TIMEZONE,
 } from './dateTime';
+
+export function isWeekendDateKey(dateKey: string): boolean {
+  const day = parseDateKey(dateKey).getUTCDay();
+  return day === 0 || day === 6;
+}
 
 export const DEFAULT_COMMITMENT_PIN = '5251';
 
@@ -46,10 +52,19 @@ export const DEC18_UNAVAILABILITY_EXCEPTION: CommitmentException = {
 export const DEC19_COMBINED_EXCEPTION: CommitmentException = {
   id: 'exc-2026-12-19-combined-18-19',
   dateKey: '2026-12-19',
-  type: 'reagendamento_aprovado',
+  type: 'descanso_programado',
   reason:
-    'Mutirão combinado (18 + 19 dez) — ambos os dias permanecem abertos juntos no cronograma, sem qualquer penalidade no Modo compromisso.',
+    'Final de semana livre (sem penalidade) — as aulas dos dias 18 e 19 foram passadas para domingo (20/12) para você concluir no seu ritmo.',
   createdAt: '2026-12-18T17:00:00-03:00',
+};
+
+export const DEC20_FREE_CATCHUP_EXCEPTION: CommitmentException = {
+  id: 'exc-2026-12-20-weekend-catchup-18-19',
+  dateKey: '2026-12-20',
+  type: 'descanso_programado',
+  reason:
+    'Domingo livre sem penalidade (todos os finais de semana são livres) — aulas dos dias 18 e 19 reunidas aqui para você concluir com tranquilidade.',
+  createdAt: '2026-12-19T23:50:00-03:00',
 };
 
 export function createInitialCommitmentState(): CommitmentState {
@@ -59,6 +74,7 @@ export function createInitialCommitmentState(): CommitmentState {
     exceptions: [
       { ...DEC18_UNAVAILABILITY_EXCEPTION },
       { ...DEC19_COMBINED_EXCEPTION },
+      { ...DEC20_FREE_CATCHUP_EXCEPTION },
     ],
     acknowledgedViolationIds: [],
     pendingPinViolationId: null,
@@ -107,10 +123,27 @@ export function ensureDec18ProtectedAndUnlocked(state: StudyAppState): StudyAppS
   exceptions = hasDec19Exception
     ? exceptions.map((ex) =>
         ex.id === DEC19_COMBINED_EXCEPTION.id || ex.dateKey === '2026-12-19'
-          ? { ...ex, type: 'reagendamento_aprovado' as const, reason: DEC19_COMBINED_EXCEPTION.reason }
+          ? {
+              ...ex,
+              type: 'descanso_programado' as const,
+              reason: DEC19_COMBINED_EXCEPTION.reason,
+            }
           : ex
       )
     : [{ ...DEC19_COMBINED_EXCEPTION }, ...exceptions];
+
+  const hasDec20Exception = exceptions.some((ex) => ex.dateKey === '2026-12-20');
+  exceptions = hasDec20Exception
+    ? exceptions.map((ex) =>
+        ex.id === DEC20_FREE_CATCHUP_EXCEPTION.id || ex.dateKey === '2026-12-20'
+          ? {
+              ...ex,
+              type: 'descanso_programado' as const,
+              reason: DEC20_FREE_CATCHUP_EXCEPTION.reason,
+            }
+          : ex
+      )
+    : [{ ...DEC20_FREE_CATCHUP_EXCEPTION }, ...exceptions];
 
   const nextScheduleOverrides = { ...(state.scheduleOverrides ?? {}) };
   const existingDec18Min = nextScheduleOverrides['2026-12-18'];
@@ -131,16 +164,18 @@ export function ensureDec18ProtectedAndUnlocked(state: StudyAppState): StudyAppS
     },
   };
 
-  // If any active penalty was previously recorded for 2026-12-18 or 2026-12-19, reverse it cleanly and clear PIN lock
-  const protectedDates = new Set(['2026-12-18', '2026-12-19']);
+  // Reverse any active penalty recorded for Dec 18, Dec 19, Dec 20, or ANY weekend (Sat/Sun)
+  const protectedDates = new Set(['2026-12-18', '2026-12-19', '2026-12-20']);
   const activeProtectedPenalties = (nextState.commitment?.penaltyLedger ?? []).filter(
-    (p) => protectedDates.has(p.dateKey) && p.exceptionStatus === 'ativa'
+    (p) =>
+      p.exceptionStatus === 'ativa' &&
+      (protectedDates.has(p.dateKey) || isWeekendDateKey(p.dateKey))
   );
   for (const penalty of activeProtectedPenalties) {
     const reversed = reverseCommitmentPenaltyEntry(
       nextState,
       penalty.id,
-      'Dias 18 e 19/12/2026 abertos juntos sem penalidade — cronograma ajustado e XP preservado.'
+      'Finais de semana e dias 18–20/12 livres sem penalidade — cronograma atualizado e XP preservado.'
     );
     nextState = reversed.nextState;
   }
@@ -207,6 +242,12 @@ export function isProtectedStudyDate(
     return {
       protected: true,
       reason: 'Dia da prova (17 jan 2027) ou posterior',
+    };
+  }
+  if (isWeekendDateKey(dateKey)) {
+    return {
+      protected: true,
+      reason: 'Final de semana livre · Sábados e domingos sem penalidade (estude no seu ritmo)',
     };
   }
   if (dateKey in scheduleOverrides && scheduleOverrides[dateKey] <= 0) {

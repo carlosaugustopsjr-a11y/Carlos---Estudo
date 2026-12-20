@@ -227,11 +227,17 @@ export function hasLocalProgressAheadOfRemote(
   if ((local.libraryDocuments?.length ?? 0) > (remote.libraryDocuments?.length ?? 0)) return true;
 
   const localMaxFormatVersion = (local.lessons ?? []).reduce(
-    (acc, l) => acc + (l.textFormatVersion ?? 0),
+    (acc, l) =>
+      acc +
+      (l.textFormatVersion ?? 0) +
+      (l.chapters ?? []).reduce((cAcc, ch) => cAcc + (ch.didacticRewriteVersion ?? 0) * 10, 0),
     0
   );
   const remoteMaxFormatVersion = (remote.lessons ?? []).reduce(
-    (acc, l) => acc + (l.textFormatVersion ?? 0),
+    (acc, l) =>
+      acc +
+      (l.textFormatVersion ?? 0) +
+      (l.chapters ?? []).reduce((cAcc, ch) => cAcc + (ch.didacticRewriteVersion ?? 0) * 10, 0),
     0
   );
   if (localMaxFormatVersion > remoteMaxFormatVersion) return true;
@@ -279,17 +285,36 @@ export function mergeCloudAndLocalState(
     }
   }
 
-  // Merge lessons preserving whichever copy has the newer lossless textFormatVersion
+  // Merge lessons preserving whichever copy has newer lossless textFormatVersion & rewritten didactic chapters
+  const scoreLessonQuality = (lesson: StudyAppState['lessons'][number]) =>
+    (lesson.textFormatVersion ?? 0) +
+    (lesson.chapters ?? []).reduce(
+      (acc, ch) => acc + (ch.didacticRewriteVersion ?? 0) * 10,
+      0
+    );
+
   const lessonMap = new Map(
     (remote.lessons ?? []).map((l) => [l.id, l])
   );
   for (const l of local.lessons ?? []) {
     const existing = lessonMap.get(l.id);
-    if (
-      !existing ||
-      (l.textFormatVersion ?? 0) >= (existing.textFormatVersion ?? 0)
-    ) {
-      lessonMap.set(l.id, l);
+    if (!existing || scoreLessonQuality(l) >= scoreLessonQuality(existing)) {
+      // Also preserve individually rewritten chapters from existing if local hasn't rewritten them yet
+      if (existing && existing.chapters.length === l.chapters.length) {
+        const mergedChapters = l.chapters.map((localCh, idx) => {
+          const remoteCh = existing.chapters[idx];
+          if (
+            remoteCh &&
+            (remoteCh.didacticRewriteVersion ?? 0) > (localCh.didacticRewriteVersion ?? 0)
+          ) {
+            return remoteCh;
+          }
+          return localCh;
+        });
+        lessonMap.set(l.id, { ...l, chapters: mergedChapters });
+      } else {
+        lessonMap.set(l.id, l);
+      }
     }
   }
 

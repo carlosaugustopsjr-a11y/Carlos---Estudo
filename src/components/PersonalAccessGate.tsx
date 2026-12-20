@@ -175,7 +175,7 @@ export const PersonalAccessGate: React.FC<PersonalAccessGateProps> = ({ children
         {/* Footer Privacy Note */}
         <div className="flex items-center justify-center gap-1.5 text-[11px] text-[#697386] dark:text-[#A1A8BD]">
           <ShieldCheck className="w-3.5 h-3.5 text-[#9674C4] shrink-0" />
-          <span>Seus PDFs originais nunca são alterados · Recursos de IA desativados por padrão</span>
+          <span>Seus PDFs originais nunca são alterados · Progresso salvo automaticamente na nuvem</span>
         </div>
       </div>
     </div>

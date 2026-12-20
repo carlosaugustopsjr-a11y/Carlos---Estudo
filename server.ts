@@ -24,7 +24,7 @@ const CACHE_TTL_MS = 1000 * 60 * 60 * 4; // 4 hours
 const MAX_CACHE_SIZE = 250;
 
 const rateLimitWindow: number[] = [];
-const RATE_LIMIT_MAX_PER_MIN = 15;
+const RATE_LIMIT_MAX_PER_MIN = 45;
 
 // Server-side daily AI request & token tracker (keyed by America/Sao_Paulo date)
 let serverAiUsageDate = '';
@@ -1909,6 +1909,349 @@ ${essayText.trim()}`,
       res.status(502).json({
         error:
           'Falha ao consultar o Gemini para corrigir a discursiva. Tente novamente em instantes ou verifique GEMINI_API_KEY no servidor.',
+      });
+    }
+  });
+
+  // =========================================================================
+  // PERSISTENT CROSS-DEVICE CLOUD STATE (/api/cloud-state)
+  // Verifies Carlos's Firebase Auth ID token server-side so any device (iMac,
+  // MacBook, iPhone, iPad) loads all lessons, rewritten texts & progress in <100ms.
+  // =========================================================================
+
+  const AUTHORIZED_EMAIL_SERVER = 'carlosaugustopsjr@gmail.com';
+  const DATA_DIR = path.resolve(__dirname, '.data');
+  const CLOUD_STATE_FILE = path.join(DATA_DIR, 'camara-quest-cloud-state.json');
+  const REWRITE_CACHE_FILE = path.join(DATA_DIR, 'rewritten-chapters-cache.json');
+
+  const ensureDataDir = () => {
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+    } catch {
+      // ignore read-only fs errors gracefully
+    }
+  };
+
+  let firebasePublicApiKey = '';
+  try {
+    const fbCfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(fbCfgPath)) {
+      const fbCfg = JSON.parse(fs.readFileSync(fbCfgPath, 'utf-8')) as { apiKey?: string };
+      firebasePublicApiKey = fbCfg.apiKey ?? '';
+    }
+  } catch {
+    firebasePublicApiKey = '';
+  }
+
+  const verifiedTokenCache = new Map<string, { email: string; expiresAt: number }>();
+
+  async function verifyAuthorizedFirebaseUser(
+    req: express.Request
+  ): Promise<{ ok: boolean; email?: string; error?: string }> {
+    const token = extractBearerToken(req);
+    if (!token) {
+      return { ok: false, error: 'Token de autenticação ausente.' };
+    }
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const cached = verifiedTokenCache.get(tokenHash);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { ok: true, email: cached.email };
+    }
+    if (!firebasePublicApiKey) {
+      return { ok: false, error: 'Configuração de autenticação indisponível no servidor.' };
+    }
+
+    try {
+      const resp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebasePublicApiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken: token }),
+        }
+      );
+      if (!resp.ok) {
+        return { ok: false, error: 'Sessão inválida ou expirada.' };
+      }
+      const data = (await resp.json()) as {
+        users?: Array<{ email?: string; emailVerified?: boolean }>;
+      };
+      const email = data.users?.[0]?.email?.trim().toLowerCase() ?? '';
+      if (email !== AUTHORIZED_EMAIL_SERVER) {
+        return { ok: false, error: 'Conta não autorizada para este ambiente pessoal.' };
+      }
+      verifiedTokenCache.set(tokenHash, {
+        email,
+        expiresAt: Date.now() + 5 * 60 * 1000,
+      });
+      return { ok: true, email };
+    } catch {
+      return { ok: false, error: 'Falha ao validar sessão.' };
+    }
+  }
+
+  app.get('/api/cloud-state', async (req, res) => {
+    const authCheck = await verifyAuthorizedFirebaseUser(req);
+    if (!authCheck.ok) {
+      res.status(401).json({ error: authCheck.error });
+      return;
+    }
+    try {
+      if (!fs.existsSync(CLOUD_STATE_FILE)) {
+        res.json({ found: false, state: null, savedAt: null });
+        return;
+      }
+      const raw = fs.readFileSync(CLOUD_STATE_FILE, 'utf-8');
+      const parsed = JSON.parse(raw) as { savedAt?: string; state?: unknown };
+      res.json({
+        found: Boolean(parsed?.state),
+        state: parsed?.state ?? null,
+        savedAt: parsed?.savedAt ?? null,
+      });
+    } catch (err) {
+      console.error('Erro ao ler /api/cloud-state:', err);
+      res.status(500).json({ error: 'Não foi possível ler o estado salvo no servidor.' });
+    }
+  });
+
+  app.put('/api/cloud-state', async (req, res) => {
+    const authCheck = await verifyAuthorizedFirebaseUser(req);
+    if (!authCheck.ok) {
+      res.status(401).json({ error: authCheck.error });
+      return;
+    }
+    const incomingState = req.body?.state;
+    if (!incomingState || typeof incomingState !== 'object') {
+      res.status(400).json({ error: 'Estado inválido.' });
+      return;
+    }
+
+    try {
+      ensureDataDir();
+      const savedAt = new Date().toISOString();
+      const payload = JSON.stringify({
+        app: 'Câmara Quest 2027',
+        email: authCheck.email,
+        savedAt,
+        state: incomingState,
+      });
+      const tmpPath = `${CLOUD_STATE_FILE}.tmp`;
+      fs.writeFileSync(tmpPath, payload, 'utf-8');
+      fs.renameSync(tmpPath, CLOUD_STATE_FILE);
+      res.json({ ok: true, savedAt, sizeBytes: Buffer.byteLength(payload, 'utf-8') });
+    } catch (err) {
+      console.error('Erro ao salvar /api/cloud-state:', err);
+      res.status(500).json({ error: 'Falha ao gravar estado na nuvem.' });
+    }
+  });
+
+  // =========================================================================
+  // DIDACTIC CHAPTER REWRITER (/api/ai/rewrite-chapter)
+  // Transforms dry/copied PDF text into fresh, agile, TDAH-friendly study prose
+  // using Gemini (gemini-helium) with persistent disk caching.
+  // =========================================================================
+
+  const loadRewriteDiskCache = (): Record<string, unknown> => {
+    try {
+      if (fs.existsSync(REWRITE_CACHE_FILE)) {
+        return JSON.parse(fs.readFileSync(REWRITE_CACHE_FILE, 'utf-8')) as Record<string, unknown>;
+      }
+    } catch {
+      // ignore corrupted cache
+    }
+    return {};
+  };
+
+  const rewriteDiskCache: Record<string, unknown> = loadRewriteDiskCache();
+
+  const saveRewriteDiskCache = () => {
+    try {
+      ensureDataDir();
+      const keys = Object.keys(rewriteDiskCache);
+      if (keys.length > 400) {
+        for (const k of keys.slice(0, keys.length - 400)) {
+          delete rewriteDiskCache[k];
+        }
+      }
+      const tmpPath = `${REWRITE_CACHE_FILE}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(rewriteDiskCache), 'utf-8');
+      fs.renameSync(tmpPath, REWRITE_CACHE_FILE);
+    } catch {
+      // ignore disk write failures gracefully
+    }
+  };
+
+  const CHAPTER_REWRITE_SCHEMA = {
+    type: 'object',
+    properties: {
+      cleanTitle: {
+        type: 'string',
+        description: 'Título curto, claro e convidativo para o capítulo (sem códigos feios de PDF).',
+      },
+      summaryLead: {
+        type: 'string',
+        description:
+          'Uma frase cristalina de 1 a 2 linhas resumindo a ideia central do capítulo para orientar a mente antes da leitura.',
+      },
+      sections: {
+        type: 'array',
+        description: 'Entre 2 e 6 micro-blocos didáticos e ágeis cobrindo todo o conteúdo essencial da fonte.',
+        items: {
+          type: 'object',
+          properties: {
+            heading: {
+              type: 'string',
+              description: 'Subtítulo intuitivo e direto (ex.: "O que são as Comissões na prática?").',
+            },
+            paragraphs: {
+              type: 'array',
+              description:
+                '1 a 3 parágrafos curtos, fluidos e 100% reescritos com linguagem leve e didática, usando **negrito** estratégico em artigos, prazos, quóruns e palavras-chave.',
+              items: { type: 'string' },
+            },
+            bulletPoints: {
+              type: 'array',
+              description:
+                'Opcional: 2 a 5 pontos práticos curtos para memorização rápida (regras, requisitos, etapas ou diferenças).',
+              items: { type: 'string' },
+            },
+            practicalExample: {
+              type: 'string',
+              description:
+                'Opcional: 1 exemplo prático rápido do dia a dia da Câmara dos Deputados ou de questão Cebraspe para fixar o conceito.',
+            },
+          },
+          required: ['heading', 'paragraphs'],
+        },
+      },
+      cebraspeWatchout: {
+        type: 'string',
+        description:
+          '1 alerta curto e direto sobre a pegadinha clássica que o Cebraspe costuma usar neste assunto.',
+      },
+      quickTakeaways: {
+        type: 'array',
+        description: '3 a 4 frases-relâmpago finais ("Leve para a prova") para revisão em 15 segundos.',
+        items: { type: 'string' },
+      },
+      comparativeTable: {
+        type: 'object',
+        description:
+          'Opcional: preencha quando o trecho comparar 2 ou mais institutos, tipos, quóruns ou classificações.',
+        properties: {
+          title: { type: 'string' },
+          headers: { type: 'array', items: { type: 'string' } },
+          rows: {
+            type: 'array',
+            items: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        required: ['title', 'headers', 'rows'],
+      },
+    },
+    required: ['cleanTitle', 'summaryLead', 'sections', 'cebraspeWatchout', 'quickTakeaways'],
+  };
+
+  app.post('/api/ai/rewrite-chapter', async (req, res) => {
+    syncServerDailyUsage();
+
+    const {
+      subjectName,
+      lessonTitle,
+      chapterTitle,
+      rawText,
+      pageRange,
+    } = req.body ?? {};
+
+    if (typeof rawText !== 'string' || rawText.trim().length < 60) {
+      res.status(400).json({ error: 'Texto-fonte muito curto para reescrita didática.' });
+      return;
+    }
+
+    const trimmedSource = rawText.trim().slice(0, 22000);
+    const cacheKey = `rewrite_v1:${crypto
+      .createHash('sha256')
+      .update(`${String(subjectName || '')}|${String(chapterTitle || '')}|${trimmedSource}`)
+      .digest('hex')}`;
+
+    const cachedMem = getCached<Record<string, unknown>>(cacheKey);
+    if (cachedMem) {
+      res.json({ rewritten: cachedMem, cached: true });
+      return;
+    }
+    if (rewriteDiskCache[cacheKey]) {
+      setCached(cacheKey, rewriteDiskCache[cacheKey]);
+      res.json({ rewritten: rewriteDiskCache[cacheKey], cached: true });
+      return;
+    }
+
+    if (!checkRateLimit()) {
+      res.status(429).json({
+        error: 'Muitas reescritas simultâneas. Aguarde alguns segundos e tente novamente.',
+      });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY não configurada no servidor (Settings > Secrets).',
+      });
+      return;
+    }
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction:
+          'Você é o melhor professor particular do Brasil preparando um aluno com TDAH para Analista Legislativo (Comunicação Social / Jornalismo) na Câmara dos Deputados (banca Cebraspe). ' +
+          'Sua missão é REESCREVER COMPLETAMENTE o conteúdo do PDF enviado criando um TEXTO NOVO, gostoso de ler, fluido, prático, direto ao ponto e ágil — NUNCA copie e cole frases soltas ou burocráticas do PDF! ' +
+          'Regras de ouro: ' +
+          '1) Escreva como um mentor inteligente explicando de forma cristalina, natural e envolvente, sem enrolação e sem juridiquês desnecessário (traduza termos difíceis logo em seguida). ' +
+          '2) Parágrafos curtos (2 a 4 linhas), ritmo agradável, usando **negrito** com critério em artigos, quóruns, prazos, exceções e palavras-chave que decidem itens do Cebraspe. ' +
+          '3) Divida o capítulo em micro-blocos lógicos com subtítulos claros (### na mente do aluno), listas objetivas quando enumerar regras e exemplos práticos concretos. ' +
+          '4) Fidelidade total ao conteúdo-fonte: cubra TODOS os conceitos, artigos, prazos e exceções presentes no trecho enviado, mas NUNCA invente números de artigos, leis ou prazos que não estejam no material ou no ordenamento vigente citado. ' +
+          '5) Ignore completamente rodapés de cursinho, números de página soltos, nomes de professores ou URLs que aparecerem no texto bruto.',
+        input: `Disciplina: ${String(subjectName || 'Concurso Câmara dos Deputados')}
+Aula: ${String(lessonTitle || 'Aula de estudo')}
+Capítulo original: ${String(chapterTitle || 'Capítulo')}
+Páginas de referência: ${String(pageRange || 'Material original')}
+
+CONTEÚDO-FONTE EXTRAÍDO DO PDF (REESCREVA 100% EM TEXTO NOVO, DIDÁTICO, PRÁTICO E GOSTOSO DE LER):
+${trimmedSource}`,
+        generation_config: {
+          thinking_level: 'low',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: CHAPTER_REWRITE_SCHEMA,
+        },
+      });
+
+      const rawJson = interaction.output_text?.trim();
+      if (!rawJson) {
+        res.status(502).json({ error: 'O Gemini não retornou conteúdo para este capítulo.' });
+        return;
+      }
+
+      const rewritten = JSON.parse(rawJson) as Record<string, unknown>;
+      setCached(cacheKey, rewritten);
+      rewriteDiskCache[cacheKey] = rewritten;
+      saveRewriteDiskCache();
+
+      serverAiRequestsToday += 1;
+      serverAiEstimatedTokensToday += Math.ceil((trimmedSource.length + rawJson.length) / 4);
+
+      res.json({ rewritten, cached: false });
+    } catch (err) {
+      console.error('Erro em /api/ai/rewrite-chapter:', err);
+      res.status(502).json({
+        error: 'Não foi possível reescrever este capítulo agora. Tente novamente em instantes.',
       });
     }
   });

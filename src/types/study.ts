@@ -199,6 +199,12 @@ export interface LessonChapter {
   expandableExamples?: ExpandableExample[];
   legalReferences?: string[];
   includeInteractiveDiagram?: boolean;
+  // Fresh didactic prose rewritten by Gemini from the source PDF (TDAH-friendly & agile)
+  didacticRewriteVersion?: number;
+  didacticSummaryLead?: string;
+  didacticWatchout?: string;
+  didacticTakeaways?: string[];
+  rawSourceParagraphs?: string[];
 }
 
 export interface ActiveRecallPrompt {

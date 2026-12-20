@@ -324,8 +324,8 @@ export const LessonQuestionsDrawer: React.FC<LessonQuestionsDrawerProps> = ({
     [fullPool, missedQuestionIds]
   );
 
-  // Hide floating trigger while PDF modal or fullscreen Pomodoro is open
-  if (pdfViewerRequest || state.pomodoro.fullscreenOpen) {
+  // Hide floating trigger while PDF modal, distraction-free mode, or fullscreen Pomodoro is open
+  if (pdfViewerRequest || state.pomodoro.fullscreenOpen || state.pomodoro.distractionFree) {
     return null;
   }
 

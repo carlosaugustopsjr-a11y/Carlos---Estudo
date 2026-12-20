@@ -61,10 +61,9 @@ export function clearDriveCloudCacheIds(): void {
   cachedStateFileId = null;
 }
 
-async function findAppCacheFolderId(token: string): Promise<string | null> {
-  if (cachedAppFolderId) return cachedAppFolderId;
+async function findAllAppCacheFolders(token: string): Promise<Array<{ id: string; modifiedTime?: string }>> {
   const q = `name = '${escapeDriveQueryLiteral(APP_CLOUD_CACHE_FOLDER_NAME)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
-  const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime)&pageSize=5`;
+  const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&orderBy=modifiedTime%20desc&fields=files(id,name,modifiedTime)&pageSize=10`;
   const resp = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -80,8 +79,14 @@ async function findAppCacheFolderId(token: string): Promise<string | null> {
   if (!resp.ok) {
     throw new Error(`Erro ao consultar pasta de cache no Google Drive (HTTP ${resp.status}).`);
   }
-  const data = (await resp.json()) as { files?: Array<{ id: string }> };
-  cachedAppFolderId = data.files?.[0]?.id ?? null;
+  const data = (await resp.json()) as { files?: Array<{ id: string; modifiedTime?: string }> };
+  return data.files ?? [];
+}
+
+async function findAppCacheFolderId(token: string): Promise<string | null> {
+  if (cachedAppFolderId) return cachedAppFolderId;
+  const folders = await findAllAppCacheFolders(token);
+  cachedAppFolderId = folders[0]?.id ?? null;
   return cachedAppFolderId;
 }
 
@@ -125,11 +130,11 @@ async function findFileInAppFolder(
   folderId: string,
   fileName: string
 ): Promise<{ id: string; modifiedTime?: string; size?: string } | null> {
-  if (fileName === APP_STATE_FILE_NAME && cachedStateFileId) {
+  if (fileName === APP_STATE_FILE_NAME && cachedStateFileId && cachedAppFolderId === folderId) {
     return { id: cachedStateFileId };
   }
   const q = `'${escapeDriveQueryLiteral(folderId)}' in parents and name = '${escapeDriveQueryLiteral(fileName)}' and trashed = false`;
-  const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime,size)&pageSize=5`;
+  const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&orderBy=modifiedTime%20desc&fields=files(id,name,modifiedTime,size)&pageSize=5`;
   const resp = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -285,31 +290,107 @@ export async function fetchDriveCloudCacheStatus(
   };
 }
 
+function scoreCloudStateRichness(st: StudyAppState | null): number {
+  if (!st) return -1;
+  const realLessons = (st.lessons ?? []).filter((l) => l.origin !== 'demonstracao').length;
+  const rewrittenChapters = (st.lessons ?? []).reduce(
+    (acc, l) =>
+      acc + (l.chapters ?? []).filter((c) => (c.didacticRewriteVersion ?? 0) >= 1).length,
+    0
+  );
+  const progressEntries = Object.values(st.lessonProgress ?? {}).reduce(
+    (acc, p) =>
+      acc +
+      (p.completedChapterIds?.length ?? 0) +
+      (p.completedStages?.length ?? 0),
+    0
+  );
+  const inauguralCount =
+    (st.inauguralLesson?.completedChapterIds?.length ?? 0) +
+    Object.keys(st.inauguralLesson?.challengeAnswers ?? {}).length;
+  return (
+    realLessons * 50 +
+    rewrittenChapters * 15 +
+    (st.libraryDocuments?.length ?? 0) * 10 +
+    progressEntries * 8 +
+    inauguralCount * 10 +
+    (st.pdfAnnotations?.length ?? 0) * 5 +
+    Math.min(500, st.xp ?? 0)
+  );
+}
+
 export async function loadStateFromDriveCloud(
   token: string
 ): Promise<DriveCloudStateResult> {
-  const folderId = await findAppCacheFolderId(token);
-  if (!folderId) {
+  // Always inspect all matching cache folders sorted by modifiedTime desc so duplicate folders can never hide saved data
+  const folders = await findAllAppCacheFolders(token);
+  if (folders.length === 0) {
     return { found: false, state: null, modifiedTime: null, fileId: null };
   }
-  const file = await findFileInAppFolder(token, folderId, APP_STATE_FILE_NAME);
-  if (!file) {
+
+  let best: {
+    folderId: string;
+    fileId: string;
+    modifiedTime: string | null;
+    state: StudyAppState;
+    richness: number;
+  } | null = null;
+
+  for (const folder of folders.slice(0, 5)) {
+    const q = `'${escapeDriveQueryLiteral(folder.id)}' in parents and name = '${escapeDriveQueryLiteral(APP_STATE_FILE_NAME)}' and trashed = false`;
+    const listUrl = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&orderBy=modifiedTime%20desc&fields=files(id,name,modifiedTime,size)&pageSize=3`;
+    const listResp = await fetch(listUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+    }).catch(() => null);
+    if (!listResp || !listResp.ok) continue;
+
+    const listData = (await listResp.json().catch(() => ({}))) as {
+      files?: Array<{ id: string; modifiedTime?: string }>;
+    };
+    const file = listData.files?.[0];
+    if (!file) continue;
+
+    const mediaResp = await fetch(
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(file.id)}?alt=media`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    ).catch(() => null);
+    if (!mediaResp || !mediaResp.ok) continue;
+
+    const parsed = (await mediaResp.json().catch(() => null)) as
+      | ({ state?: StudyAppState } & Partial<StudyAppState>)
+      | null;
+    if (!parsed) continue;
+
+    const resolvedState = (parsed.state ?? parsed) as StudyAppState;
+    const richness = scoreCloudStateRichness(resolvedState);
+    if (
+      !best ||
+      richness > best.richness ||
+      (richness === best.richness &&
+        (file.modifiedTime ?? '') > (best.modifiedTime ?? ''))
+    ) {
+      best = {
+        folderId: folder.id,
+        fileId: file.id,
+        modifiedTime: file.modifiedTime ?? null,
+        state: resolvedState,
+        richness,
+      };
+    }
+  }
+
+  if (!best) {
+    cachedAppFolderId = folders[0].id;
     return { found: false, state: null, modifiedTime: null, fileId: null };
   }
-  const mediaResp = await fetch(
-    `${DRIVE_API_BASE}/files/${encodeURIComponent(file.id)}?alt=media`,
-    { headers: { Authorization: `Bearer ${token}` } }
-  );
-  if (!mediaResp.ok) {
-    throw new Error(`Falha ao baixar progresso salvo no Google Drive (HTTP ${mediaResp.status}).`);
-  }
-  const parsed = (await mediaResp.json()) as { state?: StudyAppState } & Partial<StudyAppState>;
-  const resolvedState = (parsed?.state ?? parsed) as StudyAppState;
+
+  cachedAppFolderId = best.folderId;
+  cachedStateFileId = best.fileId;
   return {
     found: true,
-    state: resolvedState,
-    modifiedTime: file.modifiedTime ?? null,
-    fileId: file.id,
+    state: best.state,
+    modifiedTime: best.modifiedTime,
+    fileId: best.fileId,
   };
 }
 

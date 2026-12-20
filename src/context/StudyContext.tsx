@@ -82,6 +82,7 @@ import {
   connectGoogleDrive,
   disconnectGoogleDrive,
   getDriveAccessToken,
+  getFirebaseIdToken,
   initDriveAuth,
   trySilentDriveTokenRefresh,
   type DriveAuthUser,
@@ -266,6 +267,22 @@ interface StudyContextValue {
     lessonId: string,
     options?: { forceReextractPdf?: boolean; silent?: boolean }
   ) => Promise<boolean>;
+  rewriteChapterWithGemini: (
+    lessonId: string,
+    chapterId: string,
+    options?: { force?: boolean; silent?: boolean }
+  ) => Promise<boolean>;
+  rewriteLessonWithGemini: (
+    lessonId: string,
+    options?: { forceAll?: boolean; silent?: boolean }
+  ) => Promise<number>;
+  rewritingLessonProgress: {
+    lessonId: string;
+    completed: number;
+    total: number;
+    activeChapterId: string | null;
+    currentChapterTitle?: string;
+  } | null;
   batchExtractState: {
     running: boolean;
     currentIndex: number;
@@ -718,6 +735,17 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const hasPendingCloudDirtyRef = useRef<boolean>(false);
   const folderScannedThisSessionRef = useRef<boolean>(false);
   const isFirstCloudRenderRef = useRef<boolean>(true);
+  // Anti-wipe gate: NEVER push local state to cloud until initial remote pull+merge completes!
+  const cloudHydratedRef = useRef<boolean>(false);
+  const serverHydratedRef = useRef<boolean>(false);
+  const [rewritingLessonProgress, setRewritingLessonProgress] = useState<{
+    lessonId: string;
+    completed: number;
+    total: number;
+    activeChapterId: string | null;
+    currentChapterTitle?: string;
+  } | null>(null);
+  const activeRewriteLessonsRef = useRef<Set<string>>(new Set());
 
   const offlineMode = Boolean(state.settings.offlineMode);
   const offlineSubjectPacks = state.offlineSubjectPacks ?? {};
@@ -759,7 +787,119 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
   }, [state]);
 
-  // Automatic fast cloud save (600ms debounce) to Google Drive — always active when online
+  // Helper: mirror current StudyAppState to our authenticated server-side cloud store (/api/cloud-state)
+  const pushStateToServerCloud = useCallback(
+    async (snapshot: StudyAppState, options?: { keepalive?: boolean }): Promise<string | null> => {
+      try {
+        const idToken = await getFirebaseIdToken();
+        if (!idToken) return null;
+        const jsonBody = JSON.stringify({ state: snapshot });
+        const bodyBytes = new TextEncoder().encode(jsonBody).byteLength;
+        const resp = await fetch('/api/cloud-state', {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: jsonBody,
+          keepalive: Boolean(options?.keepalive && bodyBytes <= 58_000),
+        });
+        if (!resp.ok) return null;
+        const data = (await resp.json().catch(() => ({}))) as { savedAt?: string };
+        return data.savedAt ?? new Date().toISOString();
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  // Instant cross-device restore via Firebase-authenticated server store (/api/cloud-state):
+  // Runs immediately on ANY device (iMac, MacBook, iPhone, iPad) the moment Firebase Auth confirms
+  // Carlos — restoring all lessons, rewritten texts, progress, Aula Inaugural & highlights in <100ms
+  // WITHOUT needing a Drive OAuth popup or re-syncing PDFs!
+  useEffect(() => {
+    if (!isSessionAuthorized || offlineMode || serverHydratedRef.current) return;
+    serverHydratedRef.current = true;
+    let cancelled = false;
+
+    void (async () => {
+      setCloudSyncStatus('syncing');
+      try {
+        const idToken = await getFirebaseIdToken();
+        if (!idToken || cancelled) {
+          cloudHydratedRef.current = true;
+          return;
+        }
+        const resp = await fetch('/api/cloud-state', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${idToken}` },
+          cache: 'no-store',
+        });
+        if (resp.ok && !cancelled) {
+          const payload = (await resp.json().catch(() => null)) as {
+            found?: boolean;
+            state?: StudyAppState | null;
+            savedAt?: string | null;
+          } | null;
+
+          if (payload?.found && payload.state) {
+            const localSnapshot = latestStateRef.current;
+            const { merged: rawMerged, shouldPushMergedBack: localAhead } =
+              mergeCloudAndLocalState(localSnapshot, payload.state);
+            const merged = ensureDec18ProtectedAndUnlocked(rawMerged);
+            const finalMerged: StudyAppState = {
+              ...merged,
+              settings: {
+                ...merged.settings,
+                driveAuthorized: true,
+                driveAutoSyncOnOpen: true,
+                driveCloudCacheEnabled: true,
+                offlineMode: false,
+                freeLessonAccess: true,
+              },
+              offlineSubjectPacks: localSnapshot.offlineSubjectPacks ?? {},
+            };
+
+            if (!localAhead) {
+              skipNextCloudPushRef.current = true;
+            }
+            setState(finalMerged);
+            if (localAhead) {
+              const savedAt = await pushStateToServerCloud(finalMerged);
+              if (savedAt && !cancelled) setLastCloudSyncAt(savedAt);
+            } else if (!cancelled) {
+              setLastCloudSyncAt(payload.savedAt ?? new Date().toISOString());
+            }
+          } else {
+            // First ever server save: seed from current state only if it has meaningful data
+            const snap = latestStateRef.current;
+            const hasMeaningfulData =
+              snap.xp > 0 ||
+              snap.lessons.some((l) => l.origin !== 'demonstracao') ||
+              (snap.inauguralLesson?.completedChapterIds?.length ?? 0) > 0 ||
+              (snap.pdfAnnotations?.length ?? 0) > 0;
+            if (hasMeaningfulData) {
+              const savedAt = await pushStateToServerCloud(snap);
+              if (savedAt && !cancelled) setLastCloudSyncAt(savedAt);
+            }
+          }
+          if (!cancelled) setCloudSyncStatus('synced');
+        }
+      } catch {
+        // Non-fatal: Google Drive cloud sync still runs in parallel
+      } finally {
+        cloudHydratedRef.current = true;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isSessionAuthorized, offlineMode, pushStateToServerCloud]);
+
+  // Automatic silent cloud save (800ms debounce) to BOTH Server Cloud & Google Drive —
+  // strictly gated by cloudHydratedRef so a fresh device NEVER overwrites cloud data with an empty state!
   useEffect(() => {
     if (offlineMode) {
       setCloudSyncStatus('offline');
@@ -773,8 +913,12 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       skipNextCloudPushRef.current = false;
       return;
     }
-    if (!driveConnected) {
+    if (!isSessionAuthorized && !driveConnected) {
       setCloudSyncStatus('disconnected');
+      return;
+    }
+    if (!cloudHydratedRef.current) {
+      // Wait until initial pull & merge from cloud finishes before pushing any edits
       return;
     }
 
@@ -785,52 +929,67 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     cloudSyncTimerRef.current = window.setTimeout(async () => {
-      if (latestStateRef.current.settings.offlineMode) return;
+      if (latestStateRef.current.settings.offlineMode || !cloudHydratedRef.current) return;
+      const snapshot = latestStateRef.current;
+      setCloudSyncStatus('syncing');
+
+      let savedAt: string | null = null;
+
+      // 1. Always persist to instant server-side cloud store (zero OAuth popup!)
+      const serverSavedAt = await pushStateToServerCloud(snapshot);
+      if (serverSavedAt) {
+        savedAt = serverSavedAt;
+      }
+
+      // 2. Also mirror silently to Google Drive whenever a Drive token is available
       let activeToken = getDriveAccessToken();
-      if (!activeToken) {
+      if (!activeToken && driveConnected) {
         activeToken = await trySilentDriveTokenRefresh();
       }
-      if (!activeToken) {
-        setCloudSyncStatus('disconnected');
-        return;
+      if (activeToken) {
+        try {
+          const saved = await saveStateToDriveCloud(activeToken, snapshot);
+          savedAt = saved.modifiedTime;
+        } catch (err) {
+          console.warn('Falha na sincronização silenciosa no Google Drive:', err);
+        }
       }
-      setCloudSyncStatus('syncing');
-      try {
-        const snapshot = latestStateRef.current;
-        const saved = await saveStateToDriveCloud(activeToken, snapshot);
+
+      if (savedAt) {
         hasPendingCloudDirtyRef.current = false;
-        setLastCloudSyncAt(saved.modifiedTime);
+        setLastCloudSyncAt(savedAt);
         setCloudSyncStatus('synced');
-      } catch (err) {
-        console.warn('Falha na sincronização automática no Google Drive:', err);
+      } else {
         setCloudSyncStatus('error');
       }
-    }, 600);
+    }, 800);
 
     return () => {
       if (cloudSyncTimerRef.current) {
         window.clearTimeout(cloudSyncTimerRef.current);
       }
     };
-  }, [state, driveConnected, offlineMode]);
+  }, [state, isSessionAuthorized, driveConnected, offlineMode, pushStateToServerCloud]);
 
-  // Flush any unsaved changes immediately to Google Drive when switching tabs or closing the page
+  // Flush any unsaved changes immediately to cloud when switching tabs or closing the page
   useEffect(() => {
     const flushCloudImmediately = () => {
-      if (!hasPendingCloudDirtyRef.current) return;
+      if (!hasPendingCloudDirtyRef.current || !cloudHydratedRef.current) return;
       if (latestStateRef.current.settings.offlineMode) return;
-      const activeToken = getDriveAccessToken();
-      if (!activeToken) return;
       hasPendingCloudDirtyRef.current = false;
       if (cloudSyncTimerRef.current) {
         window.clearTimeout(cloudSyncTimerRef.current);
         cloudSyncTimerRef.current = null;
       }
-      void saveStateToDriveCloud(activeToken, latestStateRef.current, {
-        keepalive: true,
-      }).catch(() => {
-        hasPendingCloudDirtyRef.current = true;
-      });
+      void pushStateToServerCloud(latestStateRef.current, { keepalive: true });
+      const activeToken = getDriveAccessToken();
+      if (activeToken) {
+        void saveStateToDriveCloud(activeToken, latestStateRef.current, {
+          keepalive: true,
+        }).catch(() => {
+          hasPendingCloudDirtyRef.current = true;
+        });
+      }
     };
 
     const handleVisibilityChange = () => {
@@ -845,7 +1004,7 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       window.removeEventListener('pagehide', flushCloudImmediately);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, []);
+  }, [pushStateToServerCloud]);
 
   const randomMotivation = useCallback(() => {
     return MOTIVATIONAL_MESSAGES_PT[
@@ -2989,7 +3148,9 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           if (!localAhead) {
             skipNextCloudPushRef.current = true;
           }
+          cloudHydratedRef.current = true;
           setState(finalMerged);
+          void pushStateToServerCloud(finalMerged);
 
           if (localAhead) {
             const pushed = await saveStateToDriveCloud(accessToken, finalMerged);
@@ -3000,14 +3161,16 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
 
           pushToast({
-            title: 'Progresso sincronizado com o Google Drive',
+            title: 'Progresso sincronizado na nuvem',
             description:
-              'Suas aulas, Aula Inaugural, anotações e histórico foram combinados com segurança na nuvem.',
+              'Suas aulas, textos reescritos, Aula Inaugural, anotações e histórico foram combinados com segurança.',
             tone: 'mint',
           });
         } else {
-          // No cloud file yet — push current session immediately so Drive becomes the source of truth
+          // No Drive file yet — mark hydrated and mirror current state to Drive + Server Cloud
+          cloudHydratedRef.current = true;
           const pushed = await saveStateToDriveCloud(accessToken, latestStateRef.current);
+          void pushStateToServerCloud(latestStateRef.current);
           hasPendingCloudDirtyRef.current = false;
           setLastCloudSyncAt(pushed.modifiedTime);
         }
@@ -3077,7 +3240,9 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           if (!localAhead) {
             skipNextCloudPushRef.current = true;
           }
+          cloudHydratedRef.current = true;
           setState(finalMerged);
+          void pushStateToServerCloud(finalMerged);
 
           if (localAhead) {
             const pushed = await saveStateToDriveCloud(token, finalMerged);
@@ -3087,7 +3252,9 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             setLastCloudSyncAt(cloudResult.modifiedTime ?? new Date().toISOString());
           }
         } else if (!cancelled) {
+          cloudHydratedRef.current = true;
           const pushed = await saveStateToDriveCloud(token, latestStateRef.current);
+          void pushStateToServerCloud(latestStateRef.current);
           hasPendingCloudDirtyRef.current = false;
           setLastCloudSyncAt(pushed.modifiedTime);
         }
@@ -4152,6 +4319,284 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       loadExtractedDocumentSmart,
       pushToast,
     ]
+  );
+
+  // Rewrite a single chapter with Gemini into fresh, engaging, practical TDAH-friendly prose
+  const rewriteChapterWithGemini = useCallback(
+    async (
+      lessonId: string,
+      chapterId: string,
+      options?: { silent?: boolean; force?: boolean }
+    ): Promise<boolean> => {
+      const currentSnapshot = latestStateRef.current;
+      const lesson = currentSnapshot.lessons.find((l) => l.id === lessonId);
+      if (!lesson) return false;
+      const chapter = lesson.chapters.find((c) => c.id === chapterId);
+      if (!chapter) return false;
+
+      if (!options?.force && (chapter.didacticRewriteVersion ?? 0) >= 1) {
+        return true;
+      }
+
+      const sourceParagraphs =
+        chapter.rawSourceParagraphs && chapter.rawSourceParagraphs.length > 0
+          ? chapter.rawSourceParagraphs
+          : chapter.paragraphs;
+      const rawText = sourceParagraphs.join('\n\n').trim();
+      if (rawText.length < 60) {
+        return false;
+      }
+
+      const subject = currentSnapshot.subjects.find((s) => s.id === lesson.subjectId);
+      const pageNums = (chapter.sourceReferences ?? [])
+        .map((r) => r.pdfPageNumber)
+        .filter((n): n is number => typeof n === 'number' && n > 0);
+      const pageRange =
+        pageNums.length > 0
+          ? `p. ${Math.min(...pageNums)}–${Math.max(...pageNums)}`
+          : lesson.sourcePageRange ?? 'Material original';
+
+      try {
+        const res = await fetch('/api/ai/rewrite-chapter', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            subjectName: subject?.name ?? 'Concurso Câmara dos Deputados',
+            lessonTitle: lesson.title,
+            chapterTitle: chapter.title,
+            rawText,
+            pageRange,
+          }),
+        });
+        if (!res.ok) {
+          if (!options?.silent) {
+            const errBody = await res.json().catch(() => ({}));
+            pushToast({
+              title: 'Não foi possível reescrever o capítulo agora',
+              description:
+                (errBody as { error?: string }).error ||
+                'Verifique sua conexão e tente novamente em alguns segundos.',
+              tone: 'gold',
+            });
+          }
+          return false;
+        }
+
+        const data = (await res.json()) as {
+          rewritten?: {
+            cleanTitle?: string;
+            summaryLead?: string;
+            sections?: Array<{
+              heading?: string;
+              paragraphs?: string[];
+              bulletPoints?: string[];
+              practicalExample?: string;
+            }>;
+            cebraspeWatchout?: string;
+            quickTakeaways?: string[];
+            comparativeTable?: {
+              title?: string;
+              headers?: string[];
+              rows?: string[][];
+            };
+          };
+        };
+
+        const rw = data.rewritten;
+        if (!rw || !Array.isArray(rw.sections) || rw.sections.length === 0) {
+          return false;
+        }
+
+        const rebuiltParagraphs: string[] = [];
+        for (const sec of rw.sections) {
+          const heading = sec.heading?.trim();
+          if (heading) {
+            rebuiltParagraphs.push(`### ${heading.replace(/^#+\s*/, '')}`);
+          }
+          if (Array.isArray(sec.paragraphs)) {
+            for (const p of sec.paragraphs) {
+              const cleaned = typeof p === 'string' ? p.trim() : '';
+              if (cleaned.length > 0) rebuiltParagraphs.push(cleaned);
+            }
+          }
+          if (Array.isArray(sec.bulletPoints)) {
+            for (const bp of sec.bulletPoints) {
+              const cleaned = typeof bp === 'string' ? bp.replace(/^[-•*]\s*/, '').trim() : '';
+              if (cleaned.length > 0) rebuiltParagraphs.push(`• ${cleaned}`);
+            }
+          }
+          if (typeof sec.practicalExample === 'string' && sec.practicalExample.trim().length > 10) {
+            rebuiltParagraphs.push(`**Na prática:** ${sec.practicalExample.trim()}`);
+          }
+        }
+
+        if (rebuiltParagraphs.length === 0) {
+          return false;
+        }
+
+        const validComparativeTable =
+          !chapter.comparativeTable &&
+          rw.comparativeTable &&
+          typeof rw.comparativeTable.title === 'string' &&
+          Array.isArray(rw.comparativeTable.headers) &&
+          rw.comparativeTable.headers.length >= 2 &&
+          Array.isArray(rw.comparativeTable.rows) &&
+          rw.comparativeTable.rows.length >= 2
+            ? {
+                title: rw.comparativeTable.title.trim(),
+                headers: rw.comparativeTable.headers.map((h) => String(h).trim()),
+                rows: rw.comparativeTable.rows.map((r) =>
+                  Array.isArray(r) ? r.map((cell) => String(cell).trim()) : []
+                ),
+              }
+            : undefined;
+
+        const cleanTakeaways = Array.isArray(rw.quickTakeaways)
+          ? rw.quickTakeaways.map((t) => String(t).trim()).filter(Boolean).slice(0, 5)
+          : [];
+
+        setState((prev) => ({
+          ...prev,
+          lessons: prev.lessons.map((l) => {
+            if (l.id !== lessonId) return l;
+            return {
+              ...l,
+              chapters: l.chapters.map((c) => {
+                if (c.id !== chapterId) return c;
+                return {
+                  ...c,
+                  title: rw.cleanTitle?.trim() || c.title,
+                  rawSourceParagraphs:
+                    c.rawSourceParagraphs && c.rawSourceParagraphs.length > 0
+                      ? c.rawSourceParagraphs
+                      : c.paragraphs,
+                  paragraphs: rebuiltParagraphs,
+                  didacticRewriteVersion: 1,
+                  didacticSummaryLead: rw.summaryLead?.trim() || c.didacticSummaryLead,
+                  didacticWatchout: rw.cebraspeWatchout?.trim() || c.didacticWatchout,
+                  didacticTakeaways:
+                    cleanTakeaways.length > 0 ? cleanTakeaways : c.didacticTakeaways,
+                  comparativeTable: c.comparativeTable ?? validComparativeTable,
+                };
+              }),
+            };
+          }),
+        }));
+
+        if (!options?.silent) {
+          pushToast({
+            title: 'Capítulo reescrito em linguagem didática',
+            description: 'Texto novo, prático e salvo automaticamente na nuvem.',
+            tone: 'mint',
+          });
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [pushToast]
+  );
+
+  // Rewrite all pending chapters of a lesson sequentially (Chapter 1 immediately, then batches of 2)
+  const rewriteLessonWithGemini = useCallback(
+    async (
+      lessonId: string,
+      options?: { silent?: boolean; forceAll?: boolean }
+    ): Promise<number> => {
+      if (activeRewriteLessonsRef.current.has(lessonId)) {
+        return 0;
+      }
+      const lesson = latestStateRef.current.lessons.find((l) => l.id === lessonId);
+      if (!lesson || lesson.chapters.length === 0) return 0;
+
+      const targetChapters = options?.forceAll
+        ? lesson.chapters
+        : lesson.chapters.filter((ch) => (ch.didacticRewriteVersion ?? 0) < 1);
+
+      if (targetChapters.length === 0) {
+        if (!options?.silent) {
+          pushToast({
+            title: 'Esta aula já está 100% reescrita!',
+            description: 'Todos os capítulos já estão em linguagem prática e didática.',
+            tone: 'mint',
+          });
+        }
+        return 0;
+      }
+
+      activeRewriteLessonsRef.current.add(lessonId);
+      let completedCount = 0;
+      const total = targetChapters.length;
+
+      setRewritingLessonProgress({
+        lessonId,
+        completed: 0,
+        total,
+        activeChapterId: targetChapters[0].id,
+        currentChapterTitle: targetChapters[0].title,
+      });
+
+      try {
+        // Rewrite Chapter 1 first alone so Carlos can start reading fresh prose in ~3 seconds
+        const firstChapter = targetChapters[0];
+        const firstOk = await rewriteChapterWithGemini(lessonId, firstChapter.id, {
+          silent: true,
+          force: options?.forceAll,
+        });
+        if (firstOk) completedCount += 1;
+        setRewritingLessonProgress({
+          lessonId,
+          completed: completedCount,
+          total,
+          activeChapterId: targetChapters[1]?.id ?? null,
+          currentChapterTitle: targetChapters[1]?.title ?? firstChapter.title,
+        });
+
+        // Remaining chapters in calm batches of 2
+        for (let i = 1; i < targetChapters.length; i += 2) {
+          const batch = targetChapters.slice(i, i + 2);
+          setRewritingLessonProgress({
+            lessonId,
+            completed: completedCount,
+            total,
+            activeChapterId: batch[0].id,
+            currentChapterTitle: batch[0].title,
+          });
+          const results = await Promise.all(
+            batch.map((ch) =>
+              rewriteChapterWithGemini(lessonId, ch.id, {
+                silent: true,
+                force: options?.forceAll,
+              })
+            )
+          );
+          completedCount += results.filter(Boolean).length;
+          setRewritingLessonProgress({
+            lessonId,
+            completed: completedCount,
+            total,
+            activeChapterId: targetChapters[i + 2]?.id ?? null,
+            currentChapterTitle: targetChapters[i + 2]?.title ?? batch[batch.length - 1].title,
+          });
+        }
+
+        if (!options?.silent && completedCount > 0) {
+          pushToast({
+            title: 'Aula reescrita em texto didático!',
+            description: `${completedCount} capítulo(s) transformados em leitura prática, ágil e salvos na nuvem.`,
+            tone: 'mint',
+          });
+        }
+        return completedCount;
+      } finally {
+        activeRewriteLessonsRef.current.delete(lessonId);
+        setRewritingLessonProgress((prev) =>
+          prev?.lessonId === lessonId ? null : prev
+        );
+      }
+    },
+    [pushToast, rewriteChapterWithGemini]
   );
 
   const cancelBatchExtractAll = useCallback(() => {
@@ -5537,6 +5982,9 @@ export const StudyProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     extractDocumentContent,
     generateLessonFromDocument,
     rebuildLessonTextFromPdf,
+    rewriteChapterWithGemini,
+    rewriteLessonWithGemini,
+    rewritingLessonProgress,
     batchExtractState,
     extractAndPrepareAllDriveDocuments,
     cancelBatchExtractAll,

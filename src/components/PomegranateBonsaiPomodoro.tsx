@@ -176,8 +176,11 @@ export const PomegranateBonsaiPomodoro: React.FC<PomegranateBonsaiPomodoroProps>
     }, 230);
   };
 
-  // Hide floating bonsai while fullscreen focus overlay or PDF side-viewer is open to keep screen clean
-  if (variant === 'floating' && (pomodoro.fullscreenOpen || pdfViewerRequest)) {
+  // Hide floating bonsai while fullscreen focus overlay, distraction-free mode, or PDF side-viewer is open
+  if (
+    variant === 'floating' &&
+    (pomodoro.fullscreenOpen || pomodoro.distractionFree || pdfViewerRequest)
+  ) {
     return null;
   }
 

@@ -366,6 +366,18 @@ export function clearCachedDriveToken(): void {
   clearRefreshTimer();
 }
 
+export async function getFirebaseIdToken(): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!user || !isAuthorizedPersonalAccount(user.email)) {
+    return null;
+  }
+  try {
+    return await user.getIdToken();
+  } catch {
+    return null;
+  }
+}
+
 export async function disconnectGoogleDrive(): Promise<void> {
   cachedAccessToken = null;
   tokenExpiresAt = 0;
