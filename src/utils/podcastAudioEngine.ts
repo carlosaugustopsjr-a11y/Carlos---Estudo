@@ -76,13 +76,63 @@ function quickHash(input: string): string {
 }
 
 export function base64ToArrayBuffer(base64: string): ArrayBuffer {
-  const binary = atob(base64);
+  const clean = String(base64 || '')
+    .replace(/^data:[^;]+;base64,/i, '')
+    .replace(/[^A-Za-z0-9+/=]/g, '');
+  const binary = atob(clean);
   const len = binary.length;
   const bytes = new Uint8Array(len);
   for (let i = 0; i < len; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes.buffer;
+}
+
+/**
+ * Safari-safe JSON fetch wrapper: reads text first so HTML error pages / gateway timeouts
+ * NEVER throw Safari's cryptic "The string did not match the expected pattern." error.
+ */
+async function safeFetchJson<T extends { error?: string }>(
+  url: string,
+  body: Record<string, unknown>,
+  fallbackError: string
+): Promise<T> {
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error('Sem conexão com o servidor de áudio. Verifique seu Wi-Fi e tente novamente.');
+  }
+
+  const rawText = await resp.text();
+  if (!rawText || !rawText.trim()) {
+    throw new Error(fallbackError);
+  }
+
+  let parsed: T;
+  try {
+    parsed = JSON.parse(rawText) as T;
+  } catch {
+    // Server returned HTML (e.g., proxy timeout, 502/504, or app update in progress)
+    if (resp.status === 404 || resp.status === 502 || resp.status === 503 || resp.status === 504) {
+      throw new Error(
+        'O servidor de áudio está atualizando. Recarregue a página uma vez e aperte o play novamente.'
+      );
+    }
+    throw new Error(fallbackError);
+  }
+
+  if (!resp.ok) {
+    throw new Error(parsed.error || fallbackError);
+  }
+  return parsed;
 }
 
 export async function fetchNeuralTtsAudio(params: {
@@ -109,23 +159,22 @@ export async function fetchNeuralTtsAudio(params: {
     };
   }
 
-  const resp = await fetch('/api/ai/tts', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      text: params.text,
-      voice,
-      style: params.style,
-    }),
-  });
-
-  const data = (await resp.json()) as {
+  const data = await safeFetchJson<{
     audioBase64?: string;
     mimeType?: string;
     durationSec?: number;
     error?: string;
-  };
-  if (!resp.ok || !data.audioBase64) {
+  }>(
+    '/api/ai/tts',
+    {
+      text: params.text,
+      voice,
+      style: params.style,
+    },
+    'Não foi possível gerar a voz de estúdio agora. Tente novamente em instantes.'
+  );
+
+  if (!data.audioBase64) {
     throw new Error(data.error || 'Falha ao gerar áudio profissional.');
   }
 
@@ -164,10 +213,13 @@ export async function fetchLessonPodcastScript(params: {
     }
   }
 
-  const resp = await fetch('/api/ai/podcast/script', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+  const data = await safeFetchJson<{
+    script?: PodcastEpisodeScript;
+    cached?: boolean;
+    error?: string;
+  }>(
+    '/api/ai/podcast/script',
+    {
       lessonId: lesson.id,
       subjectName,
       lessonTitle: lesson.title,
@@ -187,15 +239,11 @@ export async function fetchLessonPodcastScript(params: {
       })),
       turboReview: lesson.turboReview,
       activeRecall: lesson.activeRecall,
-    }),
-  });
+    },
+    'Não foi possível criar uma nova versão do roteiro agora. Usando o roteiro pronto da aula.'
+  );
 
-  const data = (await resp.json()) as {
-    script?: PodcastEpisodeScript;
-    cached?: boolean;
-    error?: string;
-  };
-  if (!resp.ok || !data.script) {
+  if (!data.script) {
     throw new Error(data.error || 'Falha ao criar o roteiro do podcast.');
   }
 
@@ -231,24 +279,23 @@ export async function fetchPodcastSegmentAudio(params: {
     };
   }
 
-  const resp = await fetch('/api/ai/podcast/segment-audio', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      format: params.format,
-      lines: params.lines,
-      caioVoice,
-      claraVoice,
-    }),
-  });
-
-  const data = (await resp.json()) as {
+  const data = await safeFetchJson<{
     audioBase64?: string;
     mimeType?: string;
     durationSec?: number;
     error?: string;
-  };
-  if (!resp.ok || !data.audioBase64) {
+  }>(
+    '/api/ai/podcast/segment-audio',
+    {
+      format: params.format,
+      lines: params.lines,
+      caioVoice,
+      claraVoice,
+    },
+    'Não foi possível gravar o áudio deste bloco agora. Tente novamente em alguns segundos.'
+  );
+
+  if (!data.audioBase64) {
     throw new Error(data.error || 'Falha ao gravar o áudio deste bloco do podcast.');
   }
 

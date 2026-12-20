@@ -1,4 +1,4 @@
-const CACHE_NAME = 'camara-quest-2027-shell-v3';
+const CACHE_NAME = 'camara-quest-2027-shell-v4';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

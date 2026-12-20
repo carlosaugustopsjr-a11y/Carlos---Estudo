@@ -128,19 +128,48 @@ const audioResponseCache = new Map<
 const MAX_AUDIO_CACHE_ITEMS = 45;
 const AUDIO_CACHE_TTL_MS = 1000 * 60 * 60 * 6; // 6 hours
 
+const AUDIO_DISK_CACHE_DIR = path.resolve(__dirname, 'data', 'audio-cache');
+
+function getDiskAudioPath(key: string): string {
+  const safe = key.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+  return path.join(AUDIO_DISK_CACHE_DIR, `${safe}.wav`);
+}
+
 function getAudioCached(key: string) {
   const entry = audioResponseCache.get(key);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
+  if (entry) {
+    if (Date.now() <= entry.expiresAt) return entry;
     audioResponseCache.delete(key);
-    return null;
   }
-  return entry;
+  // Fall back to persistent disk WAV cache so restarts & multiple devices stay instant
+  try {
+    const filePath = getDiskAudioPath(key);
+    if (fs.existsSync(filePath)) {
+      const wav = fs.readFileSync(filePath);
+      const parsed = parseWavBuffer(wav);
+      const bytesPerSample = Math.max(1, (parsed.channels * parsed.bitsPerSample) / 8);
+      const durationSec = Number(
+        (parsed.pcm.length / (parsed.sampleRate * bytesPerSample)).toFixed(2)
+      );
+      const hydrated = {
+        audioBase64: wav.toString('base64'),
+        mimeType: 'audio/wav',
+        durationSec,
+        expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
+      };
+      audioResponseCache.set(key, hydrated);
+      return hydrated;
+    }
+  } catch {
+    // Ignore disk cache read errors
+  }
+  return null;
 }
 
 function setAudioCached(
   key: string,
-  val: { audioBase64: string; mimeType: string; durationSec: number }
+  val: { audioBase64: string; mimeType: string; durationSec: number },
+  wavBuffer?: Buffer
 ) {
   if (audioResponseCache.size >= MAX_AUDIO_CACHE_ITEMS) {
     const oldest = audioResponseCache.keys().next().value;
@@ -150,6 +179,37 @@ function setAudioCached(
     ...val,
     expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
   });
+
+  // Persist WAV on disk (bounded to 120 recent files)
+  if (wavBuffer && wavBuffer.length > 44) {
+    try {
+      fs.mkdirSync(AUDIO_DISK_CACHE_DIR, { recursive: true });
+      const filePath = getDiskAudioPath(key);
+      const tmpPath = `${filePath}.tmp`;
+      fs.writeFileSync(tmpPath, wavBuffer);
+      fs.renameSync(tmpPath, filePath);
+
+      const files = fs
+        .readdirSync(AUDIO_DISK_CACHE_DIR)
+        .filter((f) => f.endsWith('.wav'))
+        .map((f) => {
+          const full = path.join(AUDIO_DISK_CACHE_DIR, f);
+          return { full, mtime: fs.statSync(full).mtimeMs };
+        })
+        .sort((a, b) => a.mtime - b.mtime);
+      if (files.length > 120) {
+        for (const old of files.slice(0, files.length - 100)) {
+          try {
+            fs.unlinkSync(old.full);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // ignore disk write errors
+    }
+  }
 }
 
 /**
@@ -2645,11 +2705,15 @@ ${trimmedSource}`,
       const { wav, durationSec } = concatWavBuffers(wavBuffers, 260);
       const audioBase64 = wav.toString('base64');
 
-      setAudioCached(cacheKey, {
-        audioBase64,
-        mimeType: 'audio/wav',
-        durationSec,
-      });
+      setAudioCached(
+        cacheKey,
+        {
+          audioBase64,
+          mimeType: 'audio/wav',
+          durationSec,
+        },
+        wav
+      );
 
       serverAiRequestsToday += chunks.length;
       serverAiEstimatedTokensToday += Math.ceil(cleanedText.length / 3);
@@ -3096,11 +3160,15 @@ ${trimmedSource}`,
       const { wav, durationSec } = concatWavBuffers(wavBuffers, 180);
       const audioBase64 = wav.toString('base64');
 
-      setAudioCached(cacheKey, {
-        audioBase64,
-        mimeType: 'audio/wav',
-        durationSec,
-      });
+      setAudioCached(
+        cacheKey,
+        {
+          audioBase64,
+          mimeType: 'audio/wav',
+          durationSec,
+        },
+        wav
+      );
 
       serverAiRequestsToday += batches.length;
       serverAiEstimatedTokensToday += Math.ceil(
